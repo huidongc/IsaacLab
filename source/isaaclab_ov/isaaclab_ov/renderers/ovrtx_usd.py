@@ -233,7 +233,7 @@ def Scope "{render_data.render_scope_name}"
 def build_lidar_render_product_as_string(
     *,
     render_scope_name: str,
-    source_lidar_path: str,
+    lidar_path: str,
     products: Sequence[OVRTXRenderProduct],
     device_id: int,
 ) -> str:
@@ -246,7 +246,7 @@ def build_lidar_render_product_as_string(
 
     Args:
         render_scope_name: Root scope containing the render products and the point-cloud variable.
-        source_lidar_path: Absolute path of the source lidar prim. Every product names it.
+        lidar_path: Absolute path of the source lidar prim. Every product names it.
         products: Render products in environment order. Each has a ``path``.
         device_id: CUDA device index the products are pinned to.
 
@@ -257,7 +257,7 @@ def build_lidar_render_product_as_string(
     product_blocks = "\n\n".join(
         f'''    def RenderProduct "{Sdf.Path(product.path).name}"
     {{
-        rel camera = [<{source_lidar_path}>]
+        rel camera = [<{lidar_path}>]
         uint[] deviceIds = [{device_id}]
         rel orderedVars = [<{point_cloud}>]
     }}'''
