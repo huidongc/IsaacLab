@@ -1,0 +1,950 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="A source-guided walkthrough of Isaac Lab's vectorized RL step, from decimation and sensor refresh to same-step resets and CUDA graph replay.">
+  <title>Inside env.step() · Isaac Lab</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c1016;
+      --panel: #121923;
+      --raised: #192330;
+      --line: #2a3645;
+      --ink: #eaf1f7;
+      --body: #c4cfda;
+      --muted: #98aabd;
+      --mint: #7ae4be;
+      --blue: #8bc5ff;
+      --amber: #f3c275;
+      --violet: #c4afff;
+      --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+      font: 16px/1.7 system-ui, -apple-system, "Segoe UI", sans-serif;
+      scroll-padding-top: 28px;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--body); }
+    a { color: var(--blue); text-decoration-thickness: 1px; text-underline-offset: .22em; }
+    a:hover { color: var(--mint); }
+    :focus-visible { outline: 2px solid var(--mint); outline-offset: 4px; }
+    strong, b, th, dt, h1, h2, h3 { color: var(--ink); }
+    code, pre, kbd { font-family: var(--mono); }
+    code { font-size: .91em; color: #b2d9fc; overflow-wrap: anywhere; }
+    h1 code, h2 code, h3 code { color: inherit; font-size: .96em; }
+    pre { white-space: pre-wrap; tab-size: 4; line-height: 1.65; margin: 0; }
+    pre code { color: var(--ink); }
+    pre i { color: var(--muted); font-style: normal; }
+    pre b { color: var(--mint); font-weight: 600; }
+    p, ul, ol, dl { margin: .75rem 0 1.05rem; }
+    ul, ol { padding-left: 1.4rem; }
+    li { padding-left: .22rem; margin: .45rem 0; }
+    li::marker { color: var(--mint); font-weight: 600; }
+    p, li, dd, td { overflow-wrap: anywhere; }
+    h1, h2, h3 { line-height: 1.2; text-wrap: balance; }
+    h1 { margin: 18px 0; font-size: clamp(2.15rem, 5vw, 4.6rem); letter-spacing: -.052em; }
+    h1 code { color: var(--mint); letter-spacing: -.065em; }
+    h2 { font-size: clamp(1.55rem, 2.8vw, 2.25rem); letter-spacing: -.03em; margin: .55rem 0 1.15rem; }
+    h3 { font-size: 1.22rem; margin: 2rem 0 .65rem; letter-spacing: -.015em; }
+    .skip { position: fixed; left: 12px; top: -100px; background: var(--panel); padding: 9px; z-index: 5; }
+    .skip:focus { top: 12px; }
+    .shell { display: grid; grid-template-columns: 245px minmax(0, 1fr); max-width: 1320px; margin: auto; }
+    aside {
+      position: sticky; top: 0; height: 100vh; overflow-y: auto;
+      padding: 40px 20px 24px; border-right: 1px solid var(--line);
+    }
+    .brand { display: flex; align-items: center; gap: 11px; color: var(--ink); font-weight: 650; text-decoration: none; }
+    .brand svg { width: 32px; color: var(--mint); }
+    .meta, .eyebrow, .group, .label, .legend, .sources, .foot, .trace-caption {
+      font: 500 .76rem/1.6 var(--mono);
+    }
+    .meta, .group, .sources, .foot, .legend, .trace-caption { color: var(--muted); }
+    .meta { margin: 10px 0 32px; }
+    .group, .eyebrow, .label { letter-spacing: .115em; text-transform: uppercase; }
+    .group { display: block; font-size: .67rem; margin: 22px 0 7px 9px; }
+    nav a { display: flex; align-items: baseline; gap: 10px; padding: 7px 9px; color: var(--body); font-size: .87rem; text-decoration: none; border-radius: 6px; }
+    nav a span { font: .73rem var(--mono); color: var(--muted); }
+    nav a[aria-current], nav a:hover { background: var(--raised); color: var(--ink); }
+    nav a[aria-current] span, .eyebrow, .label { color: var(--mint); }
+    main { min-width: 0; padding: 0 clamp(26px, 5vw, 84px); }
+    header { padding: 64px 0 42px; }
+    header > p { max-width: 70ch; font-size: 1.1rem; line-height: 1.63; }
+    .signature { padding: 14px 18px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; margin: 24px 0 14px; }
+    .signature b { color: var(--mint); }
+    section { border-top: 1px solid var(--line); padding: 46px 0 48px; }
+    section > :last-child, .box > :last-child, .note > :last-child, details > :last-child { margin-bottom: 0; }
+    section > p, section > ol, section > ul, dd { max-width: 82ch; }
+    .lede { font-size: 1.065rem; color: var(--ink); }
+    .box, .sample, .trace, details {
+      border: 1px solid var(--line); border-radius: 10px; background: var(--panel); padding: 18px 20px;
+    }
+    .box h3, .trace h3 { margin-top: 0; }
+    .box p { font-size: .94rem; }
+    .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin: 20px 0; }
+    .note { margin: 1.35rem 0; padding: 12px 18px; border-left: 3px solid var(--mint); background: var(--panel); }
+    .note.warn { border-color: var(--amber); }
+    .note.warn strong:first-child { color: var(--amber); }
+    .note p { margin: .35em 0; }
+    .sample, .trace { margin: 1.3rem 0; }
+    .sample figcaption { color: var(--muted); font-size: .82rem; margin: 0 0 .75rem; }
+    .sample pre { font-size: .94rem; }
+    .flow { padding: 0; counter-reset: part; list-style: none; margin: 1.5rem 0; }
+    .flow li { position: relative; padding: 0 0 20px 49px; margin: 0; counter-increment: part; }
+    .flow li::before {
+      content: counter(part, decimal-leading-zero); position: absolute; top: 0; left: 0; width: 31px;
+      height: 31px; display: grid; place-items: center; color: var(--mint); background: var(--panel);
+      font: .78rem var(--mono); border-radius: 50%; border: 1px solid var(--line);
+    }
+    .flow li:not(:last-child)::after { content: ""; position: absolute; left: 16px; top: 33px; bottom: 0; border-left: 1px solid var(--line); }
+    .flow li:last-child { padding-bottom: 0; }
+    .flow li > strong:first-child { display: block; margin-bottom: 3px; }
+    .flow p { margin: .45rem 0 0; }
+    .scroll { overflow-x: auto; margin: 1.2rem 0; }
+    table { width: 100%; border-spacing: 0; font-size: .905rem; line-height: 1.55; }
+    th, td { padding: 12px 13px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); min-width: 8rem; }
+    thead th { font-weight: 600; color: var(--muted); background: var(--panel); }
+    tbody th { font-weight: 550; }
+    caption { color: var(--muted); text-align: left; font-size: .84rem; padding-bottom: 9px; }
+    .sources { display: flex; flex-wrap: wrap; gap: 5px 15px; padding-top: 12px; margin: 25px 0 0; border-top: 1px dashed var(--line); }
+    .sources a { text-decoration: none; overflow-wrap: anywhere; }
+    .sources a:hover { text-decoration: underline; }
+    .sources > span { display: inline-block; }
+    .sources .line { color: var(--muted); font-size: .7rem; margin-left: 5px; }
+    .sources .line:hover { color: var(--mint); }
+    .label { font-size: .67rem; }
+    details { margin: 12px 0; padding: 13px 17px; }
+    summary { cursor: pointer; color: var(--ink); font-weight: 550; }
+    summary::marker { color: var(--mint); }
+    dt { margin: 18px 0 5px; font-weight: 600; }
+    dd { margin: 0; }
+    .trace { padding: clamp(14px, 2vw, 24px); }
+    .trace p { font-size: .9rem; }
+    .controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    label { display: grid; gap: 4px; color: var(--muted); font-size: .8rem; }
+    select, button {
+      font: inherit; font-size: .87rem; color: var(--ink); background: var(--raised);
+      border: 1px solid #405169; border-radius: 6px; padding: 9px; min-width: 0; max-width: 100%; cursor: pointer;
+    }
+    button { color: var(--mint); padding: 6px 11px; }
+    select:disabled { color: var(--muted); cursor: default; }
+    .trace-head { display: flex; align-items: baseline; gap: 12px; justify-content: space-between; flex-wrap: wrap; }
+    .metrics { display: flex; gap: 12px 28px; flex-wrap: wrap; margin: 20px 0 10px; }
+    .metrics span { color: var(--muted); font-size: .78rem; }
+    .metrics b { display: block; font: 600 1.12rem/1.5 var(--mono); }
+    .trace .scroll { margin: 12px 0; }
+    .ticks { font: .76rem var(--mono); }
+    .ticks td, .ticks th { min-width: 1.9rem; text-align: center; padding: 8px 4px; border: 2px solid var(--panel); background: var(--bg); color: var(--muted); border-radius: 5px; }
+    .ticks tr > :first-child { position: sticky; left: 0; min-width: 8.4rem; text-align: left; background: var(--panel); color: var(--body); }
+    .ticks .split { border-left: 3px solid #556780; }
+    .ticks .yes { color: var(--mint); background: #193a35; }
+    .ticks .boundary { color: var(--blue); background: #19334d; }
+    .ticks .capture { color: var(--amber); background: #3d3122; }
+    .ticks .visual { color: var(--violet); background: #302843; }
+    .ticks .unit { color: var(--ink); background: var(--raised); }
+    .trace .result { color: var(--ink); margin: 12px 0; }
+    .trace-caption { display: block; }
+    .segments { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font: .8rem/1.55 var(--mono); margin: 12px 0; }
+    .segments span { padding: 7px 11px; border-radius: 5px; background: var(--raised); color: var(--body); }
+    .segments .gpu { color: var(--mint); background: #183831; }
+    .segments .host { color: var(--amber); background: #3a3022; }
+    footer { border-top: 1px solid var(--line); padding: 22px 0 58px; display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between; }
+    @media (max-width: 940px) {
+      .shell { display: block; }
+      aside { position: static; height: auto; border: 0; border-bottom: 1px solid var(--line); padding: 18px 5vw; }
+      aside .meta, .group { display: none; }
+      nav { display: flex; flex-wrap: wrap; margin-top: 10px; }
+      nav a { padding: 4px 8px; font-size: .79rem; gap: 6px; }
+      main { padding: 0 5vw; }
+      header { padding: 34px 0; }
+    }
+    @media (max-width: 650px) {
+      :root { font-size: 15px; }
+      .pair { grid-template-columns: 1fr; }
+      .controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .box, .sample { padding: 14px; }
+      section { padding: 34px 0; }
+      .flow li { padding-left: 42px; }
+      .ticks tr > :first-child { min-width: 7.7rem; }
+      .signature { padding: 12px; }
+      th, td { padding: 9px; }
+    }
+    @media print {
+      :root { color-scheme: light; font-size: 10pt; --bg: white; --panel: #f0f3f6; --raised: #e5edf3; --ink: #101520; --body: #202a35; --muted: #3e5164; --line: #ccd5dc; --mint: #00624f; --blue: #124875; --amber: #79400c; }
+      aside, .skip, button { display: none; }
+      .shell { display: block; }
+      main, section, header { padding: 8pt 0; }
+      .scroll { overflow: visible; }
+      code, .ticks td, .segments span { color: var(--ink) !important; }
+      .ticks td, .ticks th { min-width: 0; }
+      h2, h3, summary { break-after: avoid; }
+      tr, .sample, .note, .pair { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body id="top">
+  <a class="skip" href="#overview">Skip to the walkthrough</a>
+  <div class="shell">
+    <aside>
+      <a class="brand" href="#top">
+        <svg viewBox="0 0 36 32" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M1 23h9V13h9V4h15M1 29h33" />
+          <path d="M25 10v13m-5-5 5 5 5-5" />
+        </svg>
+        Isaac Lab · Runtime
+      </a>
+      <div class="meta">Source walkthrough<br>Revision 9148bb920</div>
+      <nav aria-label="Contents">
+        <span class="group">Shared mechanics</span>
+        <a href="#overview"><span>01</span>One transition</a>
+        <a href="#clocks"><span>02</span>Clocks &amp; decimation</a>
+        <a href="#trace"><span>03</span>Timing explorer</a>
+        <a href="#physics"><span>04</span>Physics backends</a>
+        <a href="#sensors"><span>05</span>Sensor updates</a>
+        <a href="#renderers"><span>06</span>Render backends</a>
+        <a href="#visualizers"><span>07</span>Viewers &amp; recording</a>
+        <span class="group">Follow the call</span>
+        <a href="#direct"><span>08</span>Direct RL</a>
+        <a href="#manager"><span>09</span>Manager-based RL</a>
+        <a href="#mdp2"><span>10</span>Experimental MDP2</a>
+        <span class="group">Execution &amp; diagnosis</span>
+        <a href="#graphs"><span>11</span>CUDA graphs</a>
+        <a href="#debug"><span>12</span>Trace a real step</a>
+      </nav>
+    </aside>
+    <main>
+      <header>
+        <div class="eyebrow">Isaac Lab / Execution guide</div>
+        <h1>Inside <code>env.step()</code></h1>
+        <p>One policy action can drive several physics ticks, multiple sensor requests, no viewer frames, and a partial reset. Follow the data from the policy to the solver and back to the next observation.</p>
+        <div class="signature"><code>obs, reward, terminated, truncated, extras = <b>env.step(action)</b></code></div>
+        <div class="foot">Vectorized RL · Source snapshot 9148bb920 · 14 Dec 2026<br>
+          Method links open the local checkout. Line ranges open the pinned source on GitHub. Examples describe simulated time, not wall-clock benchmarks.</div>
+      </header>
+
+      <section id="overview">
+        <div class="eyebrow">01 / Common model</div>
+        <h2>One call advances a batch of worlds</h2>
+        <p class="lede">The unit of <code>env.step()</code> is a control decision. The unit of physics is an integration tick. The two coincide only when decimation is one.</p>
+        <p>Assume the scene has been built, simulation handles are live, and the caller has already called <code>reset()</code>. A policy outside the environment consumes the previous observation and supplies one action per world. The environment applies those actions and constructs one reinforcement-learning transition. Policy inference, gradient updates and wrapper-specific conversions are outside this call.</p>
+        <ol class="flow">
+          <li><strong>Accept the action.</strong>Move or copy the batch to the simulation device. Transform policy outputs into task commands. This can include noise, scaling, clipping, offsets or splitting a vector into several action terms.</li>
+          <li><strong>Advance the physical world.</strong>Apply commands, submit buffered targets and forces, and integrate the configured number of physics ticks. The environment or the physics backend can own this loop. A held policy output does not imply constant force.</li>
+          <li><strong>Expose state during the loop.</strong>At the boundaries the workflow actually visits, update asset data, sensor clocks and due measurements. A visualizer can run at a different cadence. In the classic RL loops, a scheduled <code>sim.render()</code> happens <em>before</em> that iteration's <code>scene.update()</code>.</li>
+          <li><strong>Evaluate the transition.</strong>Advance episode bookkeeping. Test termination and time limits, and calculate rewards from the state reached by the action. Save any requested terminal observations before changing that state.</li>
+          <li><strong>Reset only worlds that need it.</strong>Restore selected state, reset histories and apply reset-time randomization. Propagate edited state without integrating another physics tick. Unaffected worlds continue their episodes.</li>
+          <li><strong>Produce the next observation.</strong>Run the remaining task work, including eligible events and sensor reads. Return the transition. The exact placement of commands, events, cameras, logging and recording differs by workflow.</li>
+        </ol>
+        <h3>Which episode does each output belong to?</h3>
+        <p>The task implements a Markov decision process (MDP): an action takes the current state to a successor state and produces a reward. The policy usually sees only an observation of that state. Histories, delayed sensors and noise can make observations differ from the live physics state.</p>
+        <div class="scroll" tabindex="0" role="region" aria-label="Batched transition outputs">
+          <table>
+            <caption>Typical RL return values for N worlds. Exact observation groups and action dimensions are task-defined.</caption>
+            <thead><tr><th>Value</th><th>Layout</th><th>Meaning on a step that ends an episode</th></tr></thead>
+            <tbody>
+              <tr><th><code>obs</code></th><td>Groups of tensors, leading dimension N</td><td>For a reset row, the first observation of the next episode. Other rows observe their continuing episode. A sensor can still be delayed or cleared.</td></tr>
+              <tr><th><code>reward</code></th><td>Float [N]</td><td>The reward for the transition just taken, before reset.</td></tr>
+              <tr><th><code>terminated</code></th><td>Bool [N]</td><td>A task terminal condition, such as a failure or success.</td></tr>
+              <tr><th><code>truncated</code></th><td>Bool [N]</td><td>An episode cutoff such as a timeout or an external reset, subject to the workflow's semantics.</td></tr>
+              <tr><th><code>extras</code></th><td>Dictionary</td><td>Optional diagnostics, logs, images and <code>final_obs</code>. Do not assume every key is populated every step.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="note"><strong>Two-world example.</strong> World 0 times out; world 1 keeps balancing. Both rewards reflect the action just applied. Row 0 of <code>obs</code> describes a restarted world, while row 1 describes the next balancing state. If the learning algorithm bootstraps through timeouts, use the pre-reset observation for row 0 when available, not its new initial state. Store copies of reused buffers if you need them after another step.</div>
+        <p>These are the unwrapped RL interfaces. <code>ManagerBasedEnv</code> and <code>MDP2Env</code> without the RL layer return only observations and extras. A training wrapper may combine the flags, change the observation layout or copy tensors to a different device.</p>
+        <div class="sources">
+          <a href="../source/isaaclab/isaaclab/envs/direct_rl_env.py" data-lines="356-464">DirectRLEnv.step</a>
+          <a href="../source/isaaclab/isaaclab/envs/manager_based_rl_env.py" data-lines="170-268">ManagerBasedRLEnv.step</a>
+          <a href="../source/isaaclab_experimental/isaaclab_experimental/envs/mdp2_env.py" data-lines="767-782">MDP2RLEnv.step</a>
+        </div>
+      </section>
+
+      <section id="clocks">
+        <div class="eyebrow">02 / Time</div>
+        <h2>Count ticks, not Python calls</h2>
+        <p>Let <code>h = cfg.sim.dt</code> be seconds per physics tick, <code>D = cfg.decimation</code> the number of ticks per action, and <code>R = cfg.sim.render_interval</code> the interval in physics ticks used by the normal viewer loop. These are simulation settings, not a target number of real frames per second.</p>
+        <div class="scroll" tabindex="0" role="region" aria-label="Clock example">
+          <table>
+            <caption>Worked example: h = 1/120 s, D = 4, R = 2. Assume explicit stepping and continuous rendering.</caption>
+            <thead><tr><th>Clock</th><th>Rule</th><th>In one control step</th></tr></thead>
+            <tbody>
+              <tr><th>Physics</th><td><code>physics_dt = h</code></td><td>4 ticks, each 8.33 ms. Total simulated time: 33.33 ms.</td></tr>
+              <tr><th>Policy / MDP</th><td><code>step_dt = D × h</code></td><td>1 decision, 1 transition, 30 decisions per simulated second.</td></tr>
+              <tr><th>Visualizer</th><td>Nominal interval <code>R × h</code></td><td>2 regular render calls, at ticks 2 and 4. The viewer can override the reported rendering dt.</td></tr>
+              <tr><th>Sensor buffers</th><td><code>sensor.cfg.update_period</code> in seconds</td><td>With a primed snapshot sensor, period <code>2h</code> and eager refresh: due at ticks 2 and 4. A lazy reader at tick 4 may refresh just once.</td></tr>
+              <tr><th>Solver internals</th><td>For Newton, <code>h / num_substeps</code></td><td>With 3 solver substeps per tick: 12 solver substeps, still only 4 physics ticks. These are not 12 scene updates.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <h3>Explicit versus implicit decimation</h3>
+        <div class="pair">
+          <div class="box">
+            <div class="label">Environment owns D</div>
+            <h3>Explicit loop</h3>
+            <pre><code><b>for</b> tick <b>in</b> range(D):
+    apply_and_write()
+    sim.step(render=False)
+    maybe_render()
+    scene.update(h)</code></pre>
+            <p>The host sees D boundaries. Each one can expose intermediate state to a recorder, camera, sensor or task callback. The backend may still use a graph for a single tick.</p>
+          </div>
+          <div class="box">
+            <div class="label">Physics owns D</div>
+            <h3>Implicit / folded loop</h3>
+            <pre><code><i># One outer iteration</i>
+apply_and_write_unless_delegated()
+sim.step(render=False)  <i># D ticks</i>
+maybe_render()
+scene.update(D * h)</code></pre>
+            <p>The host sees one boundary. Native actuators or delegated callbacks may still run D times inside the backend. One update with a longer dt cannot recover the intermediate poses.</p>
+          </div>
+        </div>
+        <p>These sketches describe the classic loops. The source computes <code>K = D if _physics_handles_decimation else 1</code>, then runs <code>D // K</code> iterations. Each advances <code>_sim_step_counter</code> by K before the call and passes <code>K × h</code> to the scene afterward. Decimation ownership and action ownership are separate decisions. Neither implies that the entire environment runs in a graph.</p>
+        <h3>Four counters worth separating</h3>
+        <ul>
+          <li><code>sim.get_physics_step_count()</code> counts integrated physics ticks reported by the physics manager, including ticks accounted for after outer graph replay.</li>
+          <li><code>_sim_step_counter</code> in classic environments tracks the expected physics ticks for rendering and events. It is not an independent measurement of solver progress.</li>
+          <li><code>common_step_counter</code> counts control steps for the batch. <code>episode_length_buf</code> counts control steps per row and resets independently. The classic maximum length is <code>ceil(episode_length_s / step_dt)</code>; the task decides how to enforce it.</li>
+          <li><code>sim.render_generation</code> counts executions of <code>sim.render()</code>. A reset rerender can increment this without changing physics time. A camera request can take a separate path.</li>
+        </ul>
+        <div class="note warn"><strong>Watch the modulo test.</strong> Classic RL only checks <code>_sim_step_counter % R == 0</code> at visited boundaries. With D = 4, R = 3 and folded stepping from zero, it checks 4, 8, 12… and first renders at 12, not 3. In explicit mode it visits 3, 6, 9, 12. MDP2 instead checks whether a step crossed an interval boundary and renders at most once afterward. Some combinations prevent action delegation in the first place.</div>
+        <div class="sources">
+          <a href="../source/isaaclab/isaaclab/physics/physics_manager.py" data-lines="729-799">PhysicsManager capabilities</a>
+          <a href="../source/isaaclab/isaaclab/envs/manager_based_env.py" data-lines="37-59">Delegation guard</a>
+          <a href="../source/isaaclab_newton/isaaclab_newton/physics/newton_backend.py" data-lines="765-814">Newton decimation</a>
+          <a href="../source/isaaclab/isaaclab/sim/simulation_cfg.py" data-lines="36-151">SimulationCfg</a>
+        </div>
+      </section>
+
+      <section id="trace">
+        <div class="eyebrow">03 / Worked example</div>
+        <h2>Follow two consecutive decisions</h2>
+        <p>Start with four explicit ticks per decision. Change <strong>Sensor refresh</strong> to lazy, then change <strong>Loop owner</strong> to the backend. Physics advances by the same amount each time. Look at the ticks at which the rest of the system can see it.</p>
+        <div class="trace" id="explorer" hidden>
+          <div class="trace-head">
+            <h3>Control-step timing explorer</h3>
+            <button type="button" id="defaults">Restore example</button>
+          </div>
+          <form class="controls" id="settings">
+            <label>Workflow
+              <select id="workflow"><option value="classic">Direct / manager RL</option><option value="mdp2">MDP2 RL</option></select>
+            </label>
+            <label>Loop owner
+              <select id="owner"><option value="env">Environment</option><option value="backend">Physics backend</option></select>
+            </label>
+            <label>Physics rate
+              <select id="hz"><option value="50">50 Hz</option><option value="60">60 Hz</option><option value="120" selected>120 Hz</option><option value="240">240 Hz</option></select>
+            </label>
+            <label>Decimation D
+              <select id="decimation"><option>1</option><option>2</option><option>3</option><option selected>4</option><option>5</option><option>8</option></select>
+            </label>
+            <label>Render interval R
+              <select id="interval"><option>1</option><option selected>2</option><option>3</option><option>4</option><option>5</option><option>8</option></select>
+            </label>
+            <label>Sensor refresh
+              <select id="refresh"><option value="eager">Eager · period 2h</option><option value="lazy">Lazy · period 2h</option><option value="all">Eager · period 0</option><option value="read">Lazy · period 0</option><option value="selected" hidden disabled>MDP2 · selected camera</option></select>
+            </label>
+          </form>
+          <div id="metrics" class="metrics"></div>
+          <div class="scroll" tabindex="0" role="region" aria-label="Two-step event timeline">
+            <table class="ticks" id="timeline"></table>
+          </div>
+          <div class="legend">Numbers are physics ticks. A letter marks work at the end of the tick; · means none. The center line separates decisions. Rows show cadence, not within-tick order.</div>
+          <p id="result" class="result" aria-live="polite"></p>
+          <span class="trace-caption" id="assumptions"></span>
+        </div>
+        <noscript><p class="note">The interactive example needs JavaScript. With h = 1/120 s, D = 4 and R = 2, two explicit steps integrate 8 ticks, update the scene 8 times and render 4 times. With backend-owned decimation, the two outer boundaries are ticks 4 and 8. The rest of this guide works without scripts.</p></noscript>
+        <p>This is a model of the loop, not a simulation or a compatibility checker. It assumes two uninterrupted actions, a running viewer, no reset, no extra readers, no retries and a synchronous snapshot camera. A boundary means one logical <code>sim.step</code> completion in the recorded or eager plan, not necessarily a Python call during replay. The camera row counts requests, not native engine submissions or distinct images.</p>
+      </section>
+
+      <section id="physics">
+        <div class="eyebrow">04 / Simulation</div>
+        <h2>From action targets to integrated state</h2>
+        <p class="lede">The environment chooses <em>when</em> to step. <code>SimulationContext</code> owns the simulation lifecycle. Its <code>PhysicsManager</code> translates a step into work for the selected engine.</p>
+        <h3>What is already in place before the first action?</h3>
+        <p>The resolved <code>SimulationCfg.physics</code> selects a manager. The context selects the device, instantiates and initializes that manager, and creates a <code>SceneDataProvider</code> (SDP) backed by its scene-data adapter. Configured consumers declare their scene representation and cloning needs. The <code>InteractiveScene</code> holds the replicated assets and sensors; initialization and simulation reset bind runtime views and render products. This construction is not part of every control step.</p>
+        <p>Consumers need not use the same implementation as the dynamics solver. For example, a Newton simulation can supply transforms to a compatible OVRTX renderer. A renderer config still needs a supported launcher, scene representation and device. Selecting a physics manager alone does not configure every camera.</p>
+        <h3>One outer physics iteration</h3>
+        <ol class="flow">
+          <li><strong>Set targets, then commit them.</strong>Action code typically sets buffered joint position, velocity or effort targets. <code>scene.write_data_to_sim()</code> dispatches to scene assets. An articulation can combine external wrenches, run Lab actuator models and submit commands to backend control buffers. Configured native drives may instead compute forces inside the solver. A state setter used during reset is a different path from setting the next control target.</li>
+          <li><strong>Enter <code>sim.step(render=False)</code>.</strong>The context handles a paused timeline or training pause and calls <code>backend_manager.step()</code>. It adds the number of integrated ticks returned by the manager to its counter, then calls <code>check_step()</code>. The false flag suppresses the context's automatic render call, not the integration or a later explicit render.</li>
+          <li><strong>Publish changes to consumers.</strong>Backend state and producer versions have advanced. A render consumer can request current transforms and geometry. The environment normally performs its optional render and then calls <code>scene.update(dt)</code>. The latter updates assets and sensors; it does not run another solver step.</li>
+          <li><strong>Read the results.</strong>Asset data may alias native arrays, use refreshed views, or derive values on first access. A changed timestamp invalidates a cache; it does not mean every possible tensor was eagerly copied to Python. A task reading world poses, joint accelerations and images can therefore pay different costs.</li>
+        </ol>
+        <h3>Where the engines differ</h3>
+        <div class="scroll" tabindex="0" role="region" aria-label="Physics backend paths">
+          <table>
+            <caption>Normal initialized execution in this revision. The capture column concerns the outer MDP2 physics stage.</caption>
+            <thead><tr><th>Manager</th><th>What one call does</th><th>Decimation and capture</th></tr></thead>
+            <tbody>
+              <tr><th>PhysX / Isaac Sim</th><td><code>simulate(dt, 0.0)</code>, <code>fetch_results()</code>, invalidate transforms, advance geometry version, restore the CUDA device when needed and check callback errors.</td><td>Reports one tick. Uses the default environment loop; no advertised outer step capture.</td></tr>
+              <tr><th>OVPhysX</th><td>Kit-less <code>step_sync(dt=…)</code>, update dirty articulation kinematics and advance transform and geometry versions.</td><td>Reports one tick. Physics and synchronizing state writes stay outside captured work.</td></tr>
+              <tr><th>Newton</th><td>Run the backend's integration path. The manager marks transforms changed and accounts for the tick count; solver checks and monitors run outside capture.</td><td>One or D ticks. Can capture compatible physics and masked writes. Native actuator configuration or delegated actions can move D inside.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <h3>Inside Newton's folded loop</h3>
+        <p><code>handles_decimation()</code> is true when the backend handles actions, or when actuators are active and no Lab actuators are active. The latter is why checking action delegation alone is insufficient. <code>set_decimation(D)</code> communicates the requested count; it does not by itself guarantee folding.</p>
+        <figure class="sample">
+          <figcaption>Newton's graphable-actuator path, simplified. Each indentation level is a different frequency.</figcaption>
+          <pre><code>forward_if_needed()
+stage_body_forces()
+<b>repeat</b> K times:                       <i># K = 1 or D</i>
+    prepare_solver_and_collisions()
+    pre_actuator_callbacks()          <i># delegated actions and writes, if installed</i>
+    run_native_actuators_if_present()
+    post_actuator_callbacks()
+    <b>repeat</b> num_substeps times:
+        integrate_solver(h / num_substeps)
+finish_step()                         <i># post-step callbacks, native IMU/contact updates</i></code></pre>
+        </figure>
+        <p>Newton can recompute collisions within a tick according to its solver settings. In the folded path, the contact observables used here are requested on the last physics tick and <code>_finish_step()</code> runs once after the loop. Distinguish a solver-side observable, a native sensor update and a Lab history-buffer push. Counting solver iterations alone does not tell you how many sensor samples survive.</p>
+        <div class="note"><strong>Forward is not step.</strong> <code>sim.forward()</code> asks the manager to propagate edited state, for example after a joint reset. It does not spend another <code>h</code> of physics time, even if transforms change and consumers need fresh data.</div>
+        <div class="sources">
+          <a href="../source/isaaclab/isaaclab/sim/simulation_context.py" data-lines="189-269">Context setup</a>
+          <a href="../source/isaaclab/isaaclab/sim/simulation_context.py" data-lines="588-630">step / after_replay</a>
+          <a href="../source/isaaclab/isaaclab/scene/interactive_scene.py" data-lines="480-555">Scene writes and update</a>
+          <a href="../source/isaaclab_isaacsim/isaaclab_isaacsim/physics/physx_manager.py" data-lines="452-469">PhysX</a>
+          <a href="../source/isaaclab_ov/isaaclab_ov/physics/ovphysx_manager.py" data-lines="606-633">OVPhysX</a>
+          <a href="../source/isaaclab_newton/isaaclab_newton/physics/newton_manager.py" data-lines="185-218">Newton manager</a>
+          <a href="../source/isaaclab_newton/isaaclab_newton/physics/newton_backend.py" data-lines="929-1019">Newton integration</a>
+          <a href="../source/isaaclab_newton/isaaclab_newton/assets/articulation/articulation.py" data-lines="398-465">Articulation writes</a>
+        </div>
+      </section>
+
+      <section id="sensors">
+        <div class="eyebrow">05 / Measurement</div>
+        <h2>When does a sensor really do work?</h2>
+        <p class="lede">A clock update, a sample of the world, a completed measurement and a Python read are different events. In this checkout, some reads still trigger simulation or rendering.</p>
+        <p>For a snapshot camera, sampling might mean tracing the rays for one view. For a scanning lidar, a full measurement can require many poses across a sweep. A contact sensor may maintain a history, while a native IMU can be updated by physics before any Python consumer asks for it. There is no single universal implementation of <code>sensor.data</code>.</p>
+        <h3>What <code>InteractiveScene.update(dt)</code> does</h3>
+        <ol>
+          <li>In eager mode, call <code>render_context.update_scene_state(physics_step_count)</code> first so render-backed poses are available. Then update scene assets: articulations, cables, deformables, rigid objects, collections and grippers.</li>
+          <li>Visit registered sensors using <code>force_recompute = not scene.cfg.lazy_sensor_update</code>. For an initialized <code>SensorBase</code>, positive dt marks the sensor as potentially dirty and launches the per-environment timestamp update.</li>
+          <li>Separate <em>potentially dirty</em> from <em>due</em>. The first is a host-side fast path. The latter is a device mask: after a positive update a row is due if it has not refreshed since reset, or elapsed time since refresh reaches <code>update_period − 1e-6</code>. Elapsed time is accumulated in float64.</li>
+          <li>Refresh now, batch eligible sensors, or defer to a later access. A normal refresh runs the implementation's update and then marks due rows updated: stamp the current sensor time, zero elapsed time, clear their flags, and clear the host dirty flag. This bookkeeping alone does not establish that a native sensor produced a new complete measurement.</li>
+        </ol>
+        <div class="pair">
+          <div class="box">
+            <div class="label">lazy_sensor_update = True · default</div>
+            <h3>Lazy sensor refresh</h3>
+            <p>The scene normally advances sensor time without forcing a refresh. For cameras and OVRTX lidar, a later <code>.data</code> access calls <code>_update_outdated_buffers()</code>. A reward, recorder or debug view may be the first reader, not the policy observation.</p>
+            <p>Multiple updates can collapse into one refresh. A due bit is not a queue of historical poses. With no intervening invalidation, a repeated read normally reuses the cached result.</p>
+          </div>
+          <div class="box">
+            <div class="label">lazy_sensor_update = False</div>
+            <h3>Eager sensor refresh</h3>
+            <p>Non-batched sensors receive a forced update. Batch-capable ones first advance without forcing, then <code>SensorBase._process_batch()</code> groups eligible dirty sensors by batch implementation. Camera batches can combine compatible requests.</p>
+            <p>A forced visit does not universally mean a new frame. Implementations decide how to handle masks and force flags. A camera configured with <code>render_on_demand=True</code> stays deferred in this scene loop.</p>
+          </div>
+        </div>
+        <h3>A period is not necessarily an absolute schedule</h3>
+        <p>Suppose a camera was refreshed at tick 0, has a three-tick period, and gets a scene update each tick. An eager camera can refresh at ticks 3, 6 and 9. If the only lazy reads are ticks 4 and 8, the first due bit survives until 4, elapsed time restarts there, and the next read refreshes at 8. It does not reconstruct ticks 3 and 6. The result is different from an integer scheduler pinned to a global phase.</p>
+        <ul>
+          <li><strong>Contact history:</strong> <code>BaseContactSensor.update()</code> explicitly refreshes history-bearing buffers even with a lazy scene. This can only preserve updates at boundaries the sensor actually sees.</li>
+          <li><strong>Camera:</strong> a zero period takes the fast path. For a positive period the camera checks whether any environment is due; reading the GPU mask via <code>.numpy()</code> can synchronize the host. A tiled render may cover more rows than are logically due.</li>
+          <li><strong>OVRTX lidar:</strong> a forced recompute on this revision can mark the sensor dirty and capture all rows even when the nominal period has not expired. A normal positive-period refresh instead checks the mask. Do not infer the lidar cadence solely from the base sensor class.</li>
+          <li><strong>Sensor reset:</strong> selected base clocks go to zero, last update to −1, and due flags clear. A subclass can invalidate again immediately: the camera does so and refreshes pending poses on capture. Lidar clears selected returns; a global sensor without per-world rows handles a scene reset as a whole-sensor reset.</li>
+        </ul>
+        <div class="note warn"><strong>Two meanings of “eager.”</strong> Sensor eagerness controls <em>when buffers refresh</em>. CUDA eagerness controls <em>how work is submitted</em>. A Python-driven scene can eagerly refresh sensors while Newton replays its own graph. A lazy sensor may still incur GPU work inside physics.</div>
+        <div class="sources">
+          <a href="../source/isaaclab/isaaclab/scene/interactive_scene_cfg.py" data-lines="99-104">Scene default</a>
+          <a href="../source/isaaclab/isaaclab/scene/interactive_scene.py" data-lines="517-555">InteractiveScene.update</a>
+          <a href="../source/isaaclab/isaaclab/sensors/sensor_base.py" data-lines="164-241">SensorBase.update</a>
+          <a href="../source/isaaclab/isaaclab/sensors/sensor_base.py" data-lines="410-442">Refresh and batch</a>
+          <a href="../source/isaaclab/isaaclab/sensors/kernels.py" data-lines="10-96">Due-mask kernels</a>
+          <a href="../source/isaaclab/isaaclab/sensors/contact_sensor/base_contact_sensor.py" data-lines="69-79">Contact history</a>
+          <a href="../source/isaaclab/isaaclab/sensors/camera/camera.py" data-lines="670-689">Camera reset</a>
+          <a href="../source/isaaclab_ov/isaaclab_ov/renderers/ovrtx_lidar_sensor.py" data-lines="222-265">Lidar update / reset</a>
+        </div>
+      </section>
+
+      <section id="renderers">
+        <div class="eyebrow">06 / Render backends</div>
+        <h2>How a camera or lidar reaches the renderer</h2>
+        <p class="lede">A sensor asks for a measurement. A renderer turns a representation of the scene into output buffers. The renderer is not the visualizer, and <code>sim.render()</code> is not a universal sensor capture API.</p>
+        <h3>How the pieces are connected</h3>
+        <p><code>CameraCfg.renderer_cfg</code> resolves to a concrete renderer configuration. The sensor asks <code>sim.get_or_create_backend(cfg)</code> for the runtime object. Equal configurations of the same concrete type can share a context-owned resource. The object can serve multiple independent sensors, each with its own capture state, products and outputs. Sharing a scene, sharing a renderer and sharing a native engine are different choices.</p>
+        <ol class="flow">
+          <li><strong>Prepare a due camera.</strong>Refresh the requested camera pose or pending pose, advance frame state, and let <code>prepare_capture()</code> retain metadata needed for delayed delivery. Mount transforms and body transforms must correspond to the intended sample.</li>
+          <li><strong>Make the scene visible.</strong><code>RenderContext.render_into_cameras()</code> calls <code>update_scene_state()</code>. This visits registered renderers for transform and geometry updates. SDP mappings and producer versions let consumers detect changed state, including edits between ticks. Visiting a renderer does not guarantee a full GPU upload.</li>
+          <li><strong>Submit work by renderer.</strong>Group requested cameras by renderer instance and call <code>render_batch()</code>. An implementation may loop over cameras, render tiles, or submit multiple products in one native operation.</li>
+          <li><strong>Read and process outputs.</strong>The context calls <code>read_output()</code> for each request. Some renderers write directly into the bound buffers; others map or copy results. Camera tensor processors run afterward. An asynchronous result can carry an older pose, calibration and frame number.</li>
+        </ol>
+        <div class="pair">
+          <div class="box">
+            <div class="label">Newton Warp / OptiX</div>
+            <h3>Snapshot query</h3>
+            <p>The renderer obtains transforms and geometry from the provider, updates the acceleration structure as necessary, and invokes <code>SensorCamera.update()</code> using the camera transforms and rays. Pixel buffers are bound in advance. This path does not advance an OVRTX engine clock.</p>
+            <p>Warp can capture eligible GPU work. OptiX needs a host refit, so the renderer marks it non-graphable for the outer graph. Both still need correct scheduling to observe the intended scene.</p>
+          </div>
+          <div class="box">
+            <div class="label">OVRTX</div>
+            <h3>Native render submission</h3>
+            <p>The camera path submits the backend's registered render-product set to avoid expensive re-entry, but reads back requested cameras. Fewer published outputs need not mean proportionally less native work.</p>
+            <p>The timed camera submission uses <code>sim.get_rendering_dt()</code> here. That can differ from time since this camera's last capture. With OVStage, the path commits the scene and submits the resulting ordinal synchronously.</p>
+          </div>
+        </div>
+        <h3>Asynchronous images: one capture of latency</h3>
+        <p>On the supported asynchronous OVRTX path, the renderer keeps per-camera pending and ready operations. A new request can submit the next capture while exposing the previous one. The first request primes the pipeline and waits for a fresh result. This is a delay measured in <em>camera captures</em>, not necessarily physics or control steps.</p>
+        <div class="scroll" tabindex="0" role="region" aria-label="Asynchronous delivery example">
+          <table>
+            <caption>Illustrative requests for the same camera, with no intervening reset. Letters identify captures.</caption>
+            <thead><tr><th>Physics tick</th><th>Submitted</th><th>Sync returns</th><th>Async returns</th></tr></thead>
+            <tbody>
+              <tr><th>4</th><td>A</td><td>A</td><td>A · priming</td></tr>
+              <tr><th>8</th><td>B</td><td>B</td><td>A · repeated</td></tr>
+              <tr><th>16</th><td>C</td><td>C</td><td>B · captured at 8</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Use <code>camera.data.info[output_name]["capture"]</code> where available to associate delayed pixels with their captured pose, intrinsics and frame. Live camera fields can already describe a later state. A partial OVRTX camera reset currently drains the whole tiled product's pending state, even if only one environment's rows were reset. Pixel validity and native temporal history are separate concerns.</p>
+        <h3>Why a scan is not a slow snapshot</h3>
+        <p>In this revision, <code>OVRTXLidar.data</code> can enter <code>_update_buffers_impl()</code>. It pushes current mount poses, asks for the current scene and calls <code>render_lidar()</code> for the requested lidar. Its timed native step uses <code>sample_dt = update_period or physics_dt</code>, not the measured gap between reads. A zero-time initialization submission may precede the timed one.</p>
+        <p><code>frame_rate</code> is a rational scan rate. A scanning model spreads rays over a sweep; a step closing no scan can leave previous returns in place. A step closing several can publish the newest complete one. The implementation maps the split products before writing selected rows, and handles incomplete frames differently across OVRTX versions. <code>instant_lidar=True</code> instead emits the whole pattern at the frame timestamp. Per-ray <code>valid</code> indicates hits, not whether the whole measurement is fresh.</p>
+        <div class="note warn">
+          <strong>50 Hz physics, 10 Hz scanning lidar.</strong>
+          <p>Imagine a target that moves into the beam at 40 ms and returns by 100 ms. A physically sampled sweep needs scene and mount information across 20, 40, 60, 80 and 100 ms. A single late request using the final pose loses the excursion even if the engine is advanced by exactly 100 ms. With a zero update period and just one lazy read, the configured native delta here can instead be only 20 ms.</p>
+          <p><strong>Design goal, not current behavior:</strong> the <a href="https://nvidia.atlassian.net/browse/OMPE-125432">sensor timing epic</a> separates required physics-driven samples from completion, publication and reads. A read would return a retained result, not retroactively simulate missed motion. Do not assume that contract is implemented by this checkout.</p>
+        </div>
+        <div class="sources">
+          <a href="../source/isaaclab/isaaclab/sim/simulation_context.py" data-lines="801-816">Backend sharing</a>
+          <a href="../source/isaaclab/isaaclab/sensors/camera/camera.py" data-lines="768-809">Camera capture</a>
+          <a href="../source/isaaclab/isaaclab/renderers/render_context.py" data-lines="315-361">RenderContext</a>
+          <a href="../source/isaaclab_newton/isaaclab_newton/renderers/newton_warp_renderer.py" data-lines="444-518">Newton camera</a>
+          <a href="../source/isaaclab_ov/isaaclab_ov/renderers/ovrtx_renderer.py" data-lines="2389-2440">OVRTX camera</a>
+          <a href="../source/isaaclab_ov/isaaclab_ov/renderers/ovrtx_renderer.py" data-lines="1946-1960">Tiled reset</a>
+          <a href="../source/isaaclab_ov/isaaclab_ov/renderers/ovrtx_lidar_sensor.py" data-lines="308-330">Lidar request</a>
+          <a href="../source/isaaclab_ov/isaaclab_ov/renderers/ovrtx_renderer.py" data-lines="1018-1033">Lidar delta</a>
+          <a href="../source/isaaclab_ov/isaaclab_ov/renderers/ovrtx_renderer.py" data-lines="1164-1212">Native lidar step</a>
+          <a href="../source/isaaclab_ov/isaaclab_ov/renderers/ovrtx_renderer.py" data-lines="1311-1372">Point-cloud publication</a>
+        </div>
+      </section>
+
+      <section id="visualizers">
+        <div class="eyebrow">07 / Presentation</div>
+        <h2>What <code>sim.render()</code> actually drives</h2>
+        <p>A visualizer presents the world to a person or supplies frames to a recorder. A camera may instead supply the policy. A viewer can also consume a camera image, so those paths can interact without being the same operation.</p>
+        <figure class="sample">
+          <figcaption>SimulationContext.render() · normal call order</figcaption>
+          <pre><code>backend_manager.pre_render()
+update_visualizers(get_rendering_dt(), skip_app_pumping)
+backend_manager.after_visualizers_render()
+<b>for</b> callback <b>in</b> ordered_render_callbacks:
+    callback(None)
+render_generation += 1</code></pre>
+        </figure>
+        <dl>
+          <dt>What makes the continuous loop run?</dt>
+          <dd><code>sim.is_rendering</code> checks for a GUI, the RTX-sensor setting, or non-headless visualizer configurations. Headless offscreen capability alone does not require continuous rendering. In classic RL the environment snapshots this flag once before the loop. A headless run can still perform sensor rendering or video capture.</dd>
+          <dt>How is a viewer updated?</dt>
+          <dd>Flush startup messages, propagate kinematics if requested, and dispatch eligible marker or live-plot callbacks. Step each running visualizer with its dt, or use zero-time updates for applicable pause handling. Closed or failed visualizers are removed. <code>get_rendering_dt()</code> uses the first positive visualizer override or the configured <code>R × h</code> fallback.</dd>
+          <dt>What does <code>render_enabled=False</code> suppress?</dt>
+          <dd>On regular classic render boundaries it passes <code>skip_app_pumping=True</code>. Kit-style visualizers that pump <code>app.update()</code> are skipped; standalone Newton, Rerun or Viser viewers can still run. Backend hooks and render callbacks still exist. It also suppresses the classic post-reset RTX rerender loop. It is not a blanket switch for every sensor-owned renderer.</dd>
+          <dt>What happens during pauses and resets?</dt>
+          <dd>The context can wait before advancing physics while keeping viewer input responsive. A viewer can request a reset; the classic RL step consumes it after evaluating the transition. Repeated reset renders are conditional, do not advance physics, and cannot reconstruct missing sensor samples.</dd>
+        </dl>
+        <h3>Three different ways to record</h3>
+        <ul>
+          <li><strong>Manager recorder terms</strong> collect task data at named hooks: pre-step, after a physics call, post-step, pre-reset and post-reset. A capture of task state is not necessarily an image.</li>
+          <li><strong>Video recorders</strong> advance once per control step, select clips by offset and interval, and request frames at a configured stride. The source may be a visualizer or a scene camera. In classic RL this occurs after resets and interval events, before the returned observations; MDP2 advances video after the scheduled work.</li>
+          <li><strong>Render callbacks</strong> run as part of <code>sim.render()</code>, for example to service a backend-specific recording path. With extra renders they may execute more often than the video recorder's control-step counter.</li>
+        </ul>
+        <p>Do not confuse <code>env.render()</code> with any of these loops. It is a separate public presentation request. Classic <code>step()</code> calls <code>sim.render()</code> at its own boundaries; it does not rely on the caller invoking <code>env.render()</code> after each action.</p>
+        <div class="sources">
+          <a href="../source/isaaclab/isaaclab/sim/simulation_context.py" data-lines="371-383">is_rendering</a>
+          <a href="../source/isaaclab/isaaclab/sim/simulation_context.py" data-lines="503-509">Rendering dt</a>
+          <a href="../source/isaaclab/isaaclab/sim/simulation_context.py" data-lines="632-716">Render and viewer hooks</a>
+          <a href="../source/isaaclab/isaaclab/envs/utils/video_recorder.py" data-lines="134-156">VideoRecorder.step</a>
+          <a href="../source/isaaclab/isaaclab/managers/recorder_manager.py" data-lines="352-380">Recorder terms</a>
+        </div>
+      </section>
+
+      <section id="direct">
+        <div class="eyebrow">08 / Workflow A</div>
+        <h2>Direct RL: the task implements the hooks</h2>
+        <p class="lede"><code>DirectRLEnv.step()</code> owns the loop. The task supplies action transforms, command writes, done conditions, reward calculation, reset behavior and observations. Read the base class and the subclass together.</p>
+        <figure class="sample">
+          <figcaption>DirectRLEnv.step · condensed pseudocode, in execution order</figcaption>
+          <pre><code>clear_step_extras("final_obs", "images")
+action = optional_action_noise(action.to(device))
+<b>_pre_physics_step</b>(action)                    <i># once per decision</i>
+rendering = sim.is_rendering
+K = D if physics_handles_decimation else 1
+<b>repeat</b> D // K times:
+    _sim_step_counter += K
+    <b>_apply_action</b>()                          <i># once per outer iteration</i>
+    scene.write_data_to_sim()
+    sim.step(render=False)
+    maybe_render_at_counter(rendering)
+    scene.update(h * K)
+
+episode_length_buf += 1
+common_step_counter += 1
+terminated, time_out = <b>_get_dones</b>()
+reset_buf = terminated | time_out
+reward = <b>_get_rewards</b>()
+truncated, ids = handle_reset_request_or_done_rows()
+maybe_forward_and_rerender(ids)
+apply_interval_events(step_dt)
+step_video_recorders()
+obs = <b>_compute_observations</b>()
+return obs, reward, terminated, truncated, extras</code></pre>
+        </figure>
+        <h3>What belongs in each hook?</h3>
+        <ol class="flow">
+          <li><strong><code>_pre_physics_step(actions)</code> · once</strong>The base pops stale terminal observations and images, moves the tensor and optionally applies action noise. The task can scale actions or compute a desired target once. It should not expect this hook to run again on each tick.</li>
+          <li><strong><code>_apply_action()</code> · once per outer call</strong>Set targets using the stored action and, if needed, current feedback. The scene then writes them to simulation. The direct base sets decimation during construction and checks <code>handles_decimation()</code>; it does not hand these Python task hooks to the manager-based action callback mechanism. With folding, verify that a controller requiring every intermediate state still has somewhere to run.</li>
+          <li><strong><code>_get_dones()</code> before <code>_get_rewards()</code></strong>Both see the successor state and incremented counters. The task returns terminal and timeout masks. A reward can read <code>reset_terminated</code> to apply a failure penalty. The base does not automatically multiply direct rewards by dt; the task controls the units.</li>
+          <li><strong><code>_reset_envs_from_buffer()</code> and <code>_reset_idx(ids)</code></strong>Normally compact the reset mask with <code>nonzero()</code>. If any worlds ended and <code>compute_final_obs</code> is enabled, compute and clone the observation tree before mutating task buffers. The base reset clears scene state, runs reset events, resets noise models and zeros selected episode lengths. Subclasses typically call the base and write their initial states.</li>
+          <li><strong><code>_get_observations()</code> through <code>_compute_observations()</code></strong>After applicable reset propagation, interval events and video, the task builds the returned groups. The optional observation noise model affects the policy group, not the critic. This wrapper is also used for the optional pre-reset observation; a single step can execute observation code twice.</li>
+        </ol>
+        <details open>
+          <summary>Reset branches that a simple loop often omits</summary>
+          <p>A pending external reset selects every world. The returned truncation mask additionally marks worlds that were not already done, without rewriting the task outcome buffers used by reset logic. For an ordinary reset the default dynamic index extraction can synchronize CUDA. A specialized mask-native override may return <code>None</code> after handling the reset, but the base requires indices for final observations or enabled RTX reset rerenders.</p>
+          <p>For nonempty returned indices, the base calls <code>sim.forward()</code>. If rendering is enabled and active and RTX sensors are present, it then issues <code>num_rerenders_on_reset</code> renders. This is distinct from an explicit full <code>env.reset()</code> with initialization or texture-loading work.</p>
+        </details>
+        <h3>Real task: Direct Cartpole</h3>
+        <p>Cartpole uses 120 Hz physics, D = 2, R = 2 and a five-second episode. One action of <code>0.25</code> becomes a <code>25 N</code> slider effort target with the configured scale of 100. In the explicit loop the same target is written twice, 8.33 ms apart. The task refreshes joint views in <code>_get_dones()</code>, tests the cart position and the 300-decision limit, then passes the pole angle, velocities, failure flag and <code>step_dt</code> to its reward function. The policy gets relative cart and pole positions followed by relative velocities.</p>
+        <div class="sources">
+          <a href="../source/isaaclab/isaaclab/envs/direct_rl_env.py" data-lines="356-464">Direct loop</a>
+          <a href="../source/isaaclab/isaaclab/envs/direct_rl_env.py" data-lines="644-728">Reset and task hooks</a>
+          <a href="../source/isaaclab_tasks/isaaclab_tasks/core/cartpole/cartpole_direct_env_cfg.py" data-lines="39-69">Cartpole parameters</a>
+          <a href="../source/isaaclab_tasks/isaaclab_tasks/core/cartpole/cartpole_direct_env.py" data-lines="41-113">Cartpole task</a>
+        </div>
+      </section>
+
+      <section id="manager">
+        <div class="eyebrow">09 / Workflow B</div>
+        <h2>Manager-based RL: terms share a schedule</h2>
+        <p class="lede"><code>ManagerBasedRLEnv</code> builds on <code>ManagerBasedEnv</code> but implements its own step. It does not call the non-RL step and then tack on rewards. Managers run configured terms at specific points in the transition.</p>
+        <figure class="sample">
+          <figcaption>ManagerBasedRLEnv.step · condensed pseudocode, in execution order</figcaption>
+          <pre><code>clear_step_extras("final_obs", "images")
+<b>action_manager.process_action</b>(action.to(device))
+if first_step: negotiate_action_and_decimation_ownership()
+recorder_manager.record_pre_step()
+rendering = sim.is_rendering
+K = D if physics_handles_decimation else 1
+<b>repeat</b> D // K times:
+    _sim_step_counter += K
+    if not physics_handles_actions:
+        action_manager.apply_action()
+        scene.write_data_to_sim()
+    sim.step(render=False)
+    recorder_manager.record_post_physics_decimation_step()
+    maybe_render_at_counter(rendering)
+    scene.update(h * K)
+
+increment_episode_and_common_counters()
+reset_buf = <b>termination_manager.compute</b>()
+terminated, time_out = read_termination_masks()
+reward = <b>reward_manager.compute</b>(dt=step_dt)
+recorder_manager.record_post_step()
+truncated, ids = select_reset_rows_or_all()
+if ids:
+    maybe_save_final_observations()
+    recorder_manager.record_pre_reset(ids)
+    _reset_idx(ids)
+    sim.forward()
+    maybe_rerender()
+    recorder_manager.record_post_reset(ids)
+command_manager.compute(dt=step_dt)
+apply_interval_events(step_dt)
+step_video_recorders()
+obs = <b>observation_manager.compute</b>(update_history=True)
+return obs, reward, terminated, truncated, extras</code></pre>
+        </figure>
+        <h3>First call: can physics own action application?</h3>
+        <p><code>ActionManager.process_action()</code> validates the width, shifts current to previous actions, stores the new batch and passes slices to each term's <code>process_actions()</code>. On the first step, <code>_handle_physics_actions()</code> then negotiates ownership. Deferring that choice allows wrappers installed after construction to affect graphability.</p>
+        <ol>
+          <li><code>_physics_can_handle_actions()</code> rejects action delegation when <code>R % D != 0</code> or a recorder needs every physics step. For eager or history-bearing sensors, the period must be a positive whole multiple of <code>step_dt</code> within the guard's tolerance. Zero or a fractional multiple blocks the handoff.</li>
+          <li>If allowed, the backend is asked to <code>handle_actions(action_manager, scene)</code>. Newton checks graphable actions and scene writers. When accepted it installs <code>apply_action</code> and <code>write_data_to_sim</code> as ordered pre-actuator callbacks. Those run inside each physics tick; the outer loop must not submit them twice.</li>
+          <li>The environment independently calls <code>handles_decimation()</code>. A negative action handoff is <em>not</em> proof that D Python iterations will occur: native-only Newton actuators can still give the backend the loop. Check both flags.</li>
+        </ol>
+        <div class="scroll" tabindex="0" role="region" aria-label="Action and decimation ownership">
+          <table>
+            <caption>Classic manager-based action paths for D &gt; 1. Counts refer to logical application, even if kernels replay.</caption>
+            <thead><tr><th>Actions / loop owned by physics</th><th>Outer calls</th><th>Where the work occurs</th></tr></thead>
+            <tbody>
+              <tr><th>No / No</th><td>D</td><td>Environment calls manager apply and scene writes D times; D opportunities for recorder and scene updates.</td></tr>
+              <tr><th>No / Yes</th><td>1</td><td>Outer apply and write once. Physics integrates D ticks with native actuator processing. No intermediate Python scene update.</td></tr>
+              <tr><th>Yes / Yes</th><td>1</td><td>Newton runs the delegated apply and write operations per tick internally. The environment sees only the final boundary.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <h3>After physics: ordering changes the transition</h3>
+        <dl>
+          <dt>Termination and reward</dt>
+          <dd>The termination manager ORs configured timeout terms separately from the other terminal terms, stores per-term outcomes and returns their union. Both masks can be true in the classic manager path. The reward manager evaluates nonzero-weight terms, sums <code>weight × term_value</code> per row, multiplies the total by <code>step_dt</code> and accumulates time-scaled episode sums. Do not multiply rate-like terms by dt a second time.</dd>
+          <dt>Recording and final observations</dt>
+          <dd><code>record_post_step()</code> runs before reset and before the new observation history is appended. External reset requests add truncations for rows not already done, as in direct RL. Otherwise the reset mask is compacted to indices. When enabled for a nonempty reset, <code>observation_manager.compute()</code> computes final observations with the default <code>update_history=False</code>. It does not append another observation-history step, although individual terms can still read sensors or run noise logic.</dd>
+          <dt>Reset, in order</dt>
+          <dd>Between recorder pre/post-reset hooks: update the curriculum for selected rows, reset scene entities, then apply reset events. Reset managers in order: observation, action, reward, curriculum, command, event, termination, recorder. Merge their reports into <code>extras["log"]</code>, then clear the selected episode lengths. The caller forwards kinematics and optionally rerenders before the post-reset hook.</dd>
+          <dt>Command and event timing</dt>
+          <dd>The command manager steps timers and updates commands after the reward and reset. Interval events then run if configured. A tracking reward can therefore compare against the command that governed the transition, while the next observation already exposes a newly resampled one. A reset event and an interval event are not interchangeable.</dd>
+          <dt>Observation construction</dt>
+          <dd>After video recorders, each active group evaluates its terms. The term path applies tensor processors, noise, clipping and scaling, followed by configured delay and history handling. <code>update_history=True</code> advances those buffers. Groups can concatenate terms or return dictionaries. An observation history is recorded at the observation cadence, not automatically at the contact sensor's cadence.</dd>
+        </dl>
+        <h3>The same Cartpole action, expressed as terms</h3>
+        <p>The manager task binds <code>JointEffortActionCfg</code> to <code>slider_to_cart</code> with scale 100. Under the same example, <code>0.25</code> again maps to a 25 N target. Relative joint positions and velocities are concatenated by a policy observation group. Cart bounds and timeout are separate terms, joint offsets are reset events, and the reward manager applies time scaling. The five-second horizon and 120 Hz / D = 2 timing agree with the direct example; the ownership of each calculation changes.</p>
+        <div class="note"><strong>Which base are you reading?</strong> The non-RL <code>ManagerBasedEnv.step()</code> shares the action and physics pattern, but omits RL termination, reward and same-step autoreset. Its post-step recorder runs after its observations. Use the RL override when reconstructing a training trace.</div>
+        <div class="sources">
+          <a href="../source/isaaclab/isaaclab/envs/manager_based_rl_env.py" data-lines="200-268">RL loop</a>
+          <a href="../source/isaaclab/isaaclab/envs/manager_based_rl_env.py" data-lines="365-407">Reset order</a>
+          <a href="../source/isaaclab/isaaclab/envs/manager_based_env.py" data-lines="538-608">Handoff and non-RL step</a>
+          <a href="../source/isaaclab_newton/isaaclab_newton/physics/newton_manager.py" data-lines="696-736">Newton callbacks</a>
+          <a href="../source/isaaclab/isaaclab/managers/action_manager.py" data-lines="399-428">Action</a>
+          <a href="../source/isaaclab/isaaclab/managers/termination_manager.py" data-lines="152-179">Termination</a>
+          <a href="../source/isaaclab/isaaclab/managers/reward_manager.py" data-lines="125-154">Reward</a>
+          <a href="../source/isaaclab/isaaclab/managers/observation_manager.py" data-lines="431-490">Observation</a>
+          <a href="../source/isaaclab_tasks/isaaclab_tasks/core/cartpole/cartpole_manager_env_cfg.py" data-lines="60-182">Manager Cartpole</a>
+        </div>
+      </section>
+
+      <section id="mdp2">
+        <div class="eyebrow">10 / Experimental workflow</div>
+        <h2>MDP2 builds an execution plan</h2>
+        <p class="lede">MDP2 is an experimental implementation in this tree, not an extra phase inside <code>ManagerBasedRLEnv</code>. It expresses a task as operations over bound scene fields and persistent state, then schedules those operations. A task plan is not itself a CUDA graph.</p>
+        <h3>Before the step</h3>
+        <p><code>MDP2Env</code> copies the scene config, disables lazy scene updates, avoids nested Newton camera graphs and builds <code>InteractiveSceneData</code>. This adapter describes fields, binds live arrays, refreshes selected backend reads and commits masked writes. <code>MDPBuilder.finalize()</code> prepares the task for its term backend, Warp by default or Torch. The term backend is independent of the physics and render backends.</p>
+        <p>The environment binds persistent actions, term state, command timers, random streams, histories and transition outputs. It scans term inputs and recorded camera sources to decide which cameras to schedule. It constructs an ordered list of work and records whether each item is capturable. Startup events run on initial construction, not every action.</p>
+        <h3>The default control step</h3>
+        <ol class="flow">
+          <li><strong>Host entry · <code>_begin_step()</code></strong>Run posted functions, validate the incoming action shape, copy it into the existing action buffer, and synchronize external workers. Retaining the same buffer address matters for replay.</li>
+          <li><strong><code>PHYSICS</code></strong><code>mdp2.process_actions()</code> handles actions applied once per control decision. <code>scene_data.simulate()</code> loops over <code>D // K</code> simulation calls. Before each it runs the applicable action work and writes scene data. It calls <code>sim.step(render=False)</code>, updates assets and non-camera sensors with <code>step_dt / physics_steps</code>, then refreshes bound views. With a folded call, the adapter does not visit each internal tick.</li>
+          <li><strong><code>EVALUATE</code></strong>Execute the planned launches for episode progress, quantities, terminations, rewards, commands and due events. With final observations enabled, the plan inserts an additional camera render before evaluation so terminal observations can see the old episode. <code>_after_evaluate()</code> handles RL bookkeeping before reset.</li>
+          <li><strong><code>RESET</code></strong>Use a world mask, normally <code>transition.done</code>, rather than compacting dynamic indices in Python. <code>ResetStep.EVENTS</code> resets scene assets and sensors, runs reset operations and updates task state. <code>ResetStep.COMMIT</code> applies pending scene writes, including affected interval-event worlds when present. The adapter invalidates affected derived state, forwards and refreshes. Budgeted evaluation can restrict which worlds restart.</li>
+          <li><strong><code>RENDER</code></strong>Request the selected cameras for the new observation, batching where supported. This is a sensor stage, not <code>sim.render()</code>. It can be omitted only when no required camera depends on it. With terminal observations enabled, the extra pre-reset camera pass is part of each step's plan, not a Python branch on whether some row ended.</li>
+          <li><strong><code>OBSERVE</code></strong>Recompute necessary quantities for new episodes, initialize their histories and advance continuing histories. Write observations for all worlds into the transition buffers.</li>
+          <li><strong>Host exit · <code>_end_step()</code></strong>Account for captured physics calls when needed, increment the control counter, and call <code>sim.render()</code> at most once if the step crossed a render interval and rendering is active. Step video recorders. The RL wrapper returns copies of observations and log values, but reward and flags are views that the next step can overwrite.</li>
+        </ol>
+        <p>The built-in phases preserve their order. User <code>Stage</code> objects can run between them; a stage is followed by <code>sim.forward()</code>. A stage marked non-capturable runs on the host. The base <code>MDP2Env</code> returns observation views and extras; <code>MDP2RLEnv</code> returns the five RL values. In the latter, truncation excludes worlds that terminated. Only ended rows of its optional <code>extras["final_obs"]</code> views are meaningful for that transition.</p>
+        <h3>What the current sensor schedule supports</h3>
+        <ul>
+          <li>The adapter treats <code>Camera</code> separately and rejects positive camera <code>update_period</code>. Selected cameras are requested at control rate in the default plan, not at arbitrary independent rates. Ordinary camera reads by task terms are restricted to observations and external-action inputs.</li>
+          <li>Other sensors use batch updates or <code>update(dt, force_recompute=True)</code> on the adapter's outer simulation boundaries. The adapter's schema explicitly exposes selected families, including contacts, joint wrenches, ray casters and cameras. Registration in a scene does not automatically make a lidar output a selectable term field.</li>
+          <li>The implementation's camera/non-camera split is not a general distinction between snapshots and accumulating measurements. Adding a sensor that needs intermediate, non-capturable native calls requires explicit scheduling or a supported fallback. A final camera pass cannot supply motion lost inside a folded sweep.</li>
+        </ul>
+        <div class="sources">
+          <a href="../source/isaaclab_experimental/isaaclab_experimental/envs/mdp2_env_cfg.py" data-lines="25-105">Step and reset config</a>
+          <a href="../source/isaaclab_experimental/isaaclab_experimental/envs/mdp2_env.py" data-lines="82-180">Build and select</a>
+          <a href="../source/isaaclab_experimental/isaaclab_experimental/envs/mdp2_env.py" data-lines="304-451">Execution plan</a>
+          <a href="../source/isaaclab_experimental/isaaclab_experimental/envs/mdp2_scene_data.py" data-lines="215-295">Sensor schema</a>
+          <a href="../source/isaaclab_experimental/isaaclab_experimental/envs/mdp2_scene_data.py" data-lines="366-424">Commit and simulate</a>
+          <a href="../source/isaaclab_experimental/isaaclab_experimental/mdp2/runtime.py" data-lines="49-102">Task runtime</a>
+          <a href="../source/isaaclab_experimental/isaaclab_experimental/envs/mdp2_env.py" data-lines="535-546">Return lifetimes</a>
+        </div>
+      </section>
+
+      <section id="graphs">
+        <div class="eyebrow">11 / GPU execution</div>
+        <h2>What CUDA captures, and what it cannot replay</h2>
+        <p class="lede">A CUDA graph records a sequence of device operations and dependencies for reuse. It reduces repeated host launch overhead. It does not record the Python interpreter, skip the physics calculation, or automatically save intermediate world states.</p>
+        <h3>Two different capture boundaries</h3>
+        <div class="box">
+          <div class="label">A · Newton's internal physics graph</div>
+          <div class="segments" aria-label="Python environment calls captured physics and then continues on the host">
+            <span class="host">Python environment</span> → <span class="gpu">Newton physics × K</span> → <span class="host">Scene / MDP / reset</span>
+          </div>
+          <p>In an ordinary direct or manager step, the Python environment still runs. If <code>NewtonCfg.use_cuda_graph</code> is enabled and the solver supports capture, Newton's <code>_launch()</code> runs a new path eagerly, then records it for subsequent calls. A cache key such as <code>("simulate", steps)</code> separates different loop sizes. The recording is not a second simulation advance.</p>
+          <p>With graphable actuators, the internal loop can replay as one graph. With non-graphable actuators, Newton can replay pieces before and after actuator work and run the actuator on the host. Inside an enclosing capture it records compatible launches into that capture instead of replaying a separate private graph. Unsupported outer capture combinations must be kept outside.</p>
+          <div class="label">B · Example segmented MDP2 step</div>
+          <div class="segments" aria-label="Host preparation and two device graphs with a renderer between them">
+            <span class="host">Begin</span> → <span class="gpu">Physics + evaluate + reset</span> → <span class="host">Native camera</span> → <span class="gpu">Observe</span> → <span class="host">End</span>
+          </div>
+          <p>Illustrative partition only. A non-capturable reset, action or term creates different boundaries. If every work item is capturable, MDP2 can replay one graph for the planned work. Python entry, exit and return processing remain outside it.</p>
+        </div>
+        <h3>MDP2: first call, capture, steady state</h3>
+        <ol>
+          <li><strong>Warm up.</strong> With outer capture requested on CUDA, the first real step still runs the plan eagerly. Kernels and resources are initialized, work gets done and the environment marks itself stepped. A backend may independently warm up or cache its own graph.</li>
+          <li><strong>Partition.</strong> On a subsequent eligible step, <code>_capture_step()</code> uses the sequence of <code>(capturable, work)</code> pairs. Consecutive true entries form a graph. Consecutive false entries stay as ordinary callables, followed by <code>sim.forward()</code> to propagate eager writes. An all-host plan is possible.</li>
+          <li><strong>Record.</strong> The physics manager provides the capture context. Warp records launches; <code>torch_in_warp_capture</code> brings Torch work onto the capture stream with a memory pool kept alive by the environment. Python evaluates branches during capture, but the recorded device work runs on launch. Resource initialization, dynamic host decisions and unsupported native calls do not belong inside the capture.</li>
+          <li><strong>Replay.</strong> Execute the recorded plan for the current action. A single-graph fast path uses <code>wp.capture_launch</code>; otherwise host work and launches run in order. Later calls reuse this structure with new values copied into stable buffers. A task rebuild discards the old plan and recaptures as needed.</li>
+          <li><strong>Reconcile host state.</strong> If physics was captured, <code>_end_step()</code> calls <code>sim.after_replay(D // K)</code>. This argument counts recorded simulation calls, not necessarily integrated ticks. The manager translates calls to ticks, updates host-side state and performs checks. It does not integrate physics again. When physics ran eagerly it already accounted for itself.</li>
+        </ol>
+        <div class="note"><strong>Same count, different evidence.</strong> D = 4 can mean four recorded calls of one tick or one recorded Newton call integrating four ticks. After replay the manager reports four ticks in either case. A final host callback sees the end pose; it cannot sample an object at ticks 1, 2 and 3. If those poses matter, collect them during execution or split the work at the required boundaries.</div>
+        <h3>How does the plan decide what is safe?</h3>
+        <ul>
+          <li><strong>Physics:</strong> backend step capture, actuator graphability and action launches must all be compatible. A backend declining physics capture need not prevent independent GPU term graphs.</li>
+          <li><strong>State changes:</strong> commits require capture-compatible writes. Reset also checks actuator support and the camera renderers' reset capabilities. A GPU mask gives a fixed launch shape even when a different set of environments resets each step.</li>
+          <li><strong>Rendering:</strong> MDP2 checks scene write support and selected renderers' graphability. The Newton Warp path can participate; OptiX refits and native OVRTX operations require host work in these paths. MDP2 disables Newton cameras' private render graphs when preparing its scene.</li>
+          <li><strong>Custom work:</strong> device values can vary on replay; a Python branch, list append, counter increment or Torch random draw inside a captured stage is not a dynamic per-replay policy. Use device-side logic and supported RNG state, or declare a host stage. Avoid <code>.item()</code>, device-to-host mask inspection and dynamically sized results inside capture.</li>
+        </ul>
+        <div class="note warn"><strong>Do not diagnose capture from one switch.</strong> <code>MDP2EnvCfg.capture=False</code> disables the outer plan, not Newton's internal graph option. <code>env.is_captured</code> reflects a prepared run list, not proof of one full-step graph. Inspect <code>num_graphs</code>, the planned host boundaries and any independent backend graphs. Even with all graphs disabled, backend-owned decimation can still hide intermediate ticks.</div>
+        <h3>Validate replay against eager execution</h3>
+        <p><code>MDP2EnvCfg.verify_capture</code> accepts a number of comparison steps. The verifier uses the same seed and actions and staggers episode lengths to exercise resets. It compares observations, rewards, flags, quantities and term state. When reproducible physics is unavailable it may replace physics stepping and check the MDP alone. Passing that comparison is not proof of native sensor timing or physical fidelity. Compare the actual measurements on a moving scene too.</p>
+        <div class="sources">
+          <a href="../source/isaaclab_newton/isaaclab_newton/physics/newton_backend.py" data-lines="573-581">Solver capability</a>
+          <a href="../source/isaaclab_newton/isaaclab_newton/physics/newton_backend.py" data-lines="915-940">Newton graph cache</a>
+          <a href="../source/isaaclab_experimental/isaaclab_experimental/envs/mdp2_scene_data.py" data-lines="337-364">Partition and capture</a>
+          <a href="../source/isaaclab_experimental/isaaclab_experimental/envs/mdp2_env.py" data-lines="322-351">Replay and accounting</a>
+          <a href="../source/isaaclab_experimental/isaaclab_experimental/envs/mdp2_env.py" data-lines="493-503">Renderer graphs</a>
+          <a href="../source/isaaclab_experimental/isaaclab_experimental/envs/mdp2_verify.py" data-lines="31-86">Capture verifier</a>
+        </div>
+      </section>
+
+      <section id="debug">
+        <div class="eyebrow">12 / Field notes</div>
+        <h2>Trace a real step without changing it</h2>
+        <p>Start with a small batch and a fixed action sequence. Inspect the unwrapped environment. Separate construction, first-step compilation, graph recording and steady-state replay in any performance profile. Count events before interpreting duration.</p>
+        <figure class="sample">
+          <figcaption>Read-only inspection around an existing rollout step. Use an action valid for the unwrapped environment.</figcaption>
+          <pre><code>base = env.unwrapped
+sim = base.sim
+before = sim.get_physics_step_count(), sim.render_generation
+obs, reward, terminated, truncated, extras = base.step(action)
+after = sim.get_physics_step_count(), sim.render_generation
+print("integrated ticks:", after[0] - before[0])
+print("sim.render calls:", after[1] - before[1])
+print("control dt:", base.step_dt)
+print("backend owns loop:", sim.backend_manager.handles_decimation())</code></pre>
+        </figure>
+        <p>Use this <em>in place of</em> an existing raw step, not in addition to a wrapper's step. For a normal successful control step expect D integrated ticks. The render count includes reset rerenders, not every camera or lidar submission. Avoid adding a speculative <code>sensor.data</code> read to count refreshes: the read can change the behavior you are investigating.</p>
+        <div class="scroll" tabindex="0" role="region" aria-label="Step debugging shortcuts">
+          <table>
+            <caption>Symptoms, first checks and useful distinctions</caption>
+            <thead><tr><th>Symptom</th><th>Check first</th><th>Why</th></tr></thead>
+            <tbody>
+              <tr><th>Only one simulation call at D = 4</th><td><code>handles_decimation()</code>, actuator mode and action handoff</td><td>One call can integrate four ticks. Check the physics-counter delta, not just Python breakpoints.</td></tr>
+              <tr><th>Unexpected control or reward scale</th><td><code>sim.dt</code>, D, <code>step_dt</code>, task reward units</td><td>Doubling D doubles the control interval and changes manager reward scaling, history windows and decisions per episode.</td></tr>
+              <tr><th>Missing brief contacts or motion</th><td>Actual scene update boundaries, native sensor update positions, history length</td><td>Longer dt and a larger history buffer cannot recover samples never taken.</td></tr>
+              <tr><th>Repeated or delayed image</th><td>Capture frame metadata, async mode, period and first reader</td><td>Priming, cached data and genuine render latency look alike if you inspect only the control counter.</td></tr>
+              <tr><th>Viewer disabled but GPU cost remains</th><td>Sensor requests, registered native products, recorder sources, standalone viewers</td><td>Kit pumping, native rendering, readback and viewer updates are distinct costs.</td></tr>
+              <tr><th>Done row has an initial pose</th><td>Done mask, <code>compute_final_obs</code>, reset hooks</td><td>Same-step autoreset returns a new observation alongside the old transition's reward.</td></tr>
+              <tr><th>Python hook seems to stop running</th><td>Graph capture boundary, buffer addresses, host-only side effects</td><td>Replay reissues the recorded GPU work. It does not re-enter the Python function.</td></tr>
+              <tr><th>Outer graph has gaps</th><td>Physics, actuator, reset, renderer and custom-stage capabilities</td><td>Several graphs separated by necessary host work can be correct. Compare outputs before optimizing the boundaries.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>For timing-sensitive work, compare identical trajectories with sparse and frequent reads, then vary the intermediate motion while holding the final pose fixed. Record the physics tick, render generation, capture identity where available, and reset mask at existing boundaries. Use a GPU timeline or events on the relevant streams for device cost; CPU time around an asynchronous launch is not GPU execution time.</p>
+        <div class="note"><strong>The question to keep asking:</strong> which state existed when the work ran, and which state does the returned buffer represent? The answer depends on the integration boundary, the sensor's sampling path, the reset order and the graph boundary—not just the number of times <code>env.step()</code> was called.</div>
+      </section>
+      <footer class="foot">
+        <span>Isaac Lab · 9148bb920 · Static source walkthrough</span>
+        <a href="#top">Back to the beginning ↑</a>
+      </footer>
+    </main>
+  </div>
+  <script>
+    "use strict";
+
+    // Model only visible execution boundaries. The example does not load Isaac Lab.
+    function traceSteps({decimation: d, interval: r, owner, workflow, refresh}) {
+      const folded = owner === "backend";
+      const mdp2 = workflow === "mdp2";
+      const lazy = refresh === "lazy" || refresh === "read";
+      const period = refresh === "eager" || refresh === "lazy" ? 2 : 0;
+      let lastCapture = 0;
+      const ticks = [];
+      for (let tick = 1; tick <= 2 * d; ++tick) {
+        const end = tick % d === 0;
+        const boundary = !folded || end;
+        const viewer = mdp2
+          ? end && Math.floor(tick / r) > Math.floor((tick - d) / r)
+          : boundary && tick % r === 0;
+        const camera = mdp2 ? end : boundary && (!lazy || end) && tick - lastCapture >= period;
+        if (camera) lastCapture = tick;
+        ticks.push({tick, end, boundary, viewer, camera});
+      }
+      return ticks;
+    }
+
+    const byId = id => document.getElementById(id);
+    const inputs = ["workflow", "owner", "hz", "decimation", "interval", "refresh"];
+    function drawTrace() {
+      const mdp2 = byId("workflow").value === "mdp2";
+      const refresh = byId("refresh");
+      if (mdp2 && !refresh.disabled) {
+        refresh.dataset.previous = refresh.value;
+        refresh.value = "selected";
+      } else if (!mdp2 && refresh.disabled) {
+        refresh.value = refresh.dataset.previous || "eager";
+      }
+      refresh.disabled = mdp2;
+      const config = Object.fromEntries(inputs.map(key => [key, byId(key).value]));
+      const d = Number(config.decimation);
+      const hz = Number(config.hz);
+      const ticks = traceSteps({...config, decimation: d, interval: Number(config.interval)});
+      const at = key => ticks.filter(t => t[key]).map(t => t.tick);
+      const pretty = value => Number(value.toFixed(2));
+      const metrics = [
+        ["Control rate", `${pretty(hz / d)} Hz`],
+        ["Time / action", `${pretty(1000 * d / hz)} ms`],
+        ["Ticks total", ticks.length],
+        ["Outer boundaries", at("boundary").length],
+        ["Viewer calls", at("viewer").length],
+        ["Camera requests", at("camera").length]
+      ];
+      byId("metrics").innerHTML = metrics.map(([name, value]) => `<span><b>${value}</b>${name}</span>`).join("");
+      const rows = [
+        ["Integration", "tick", "P", "yes"],
+        ["Outer boundary", "boundary", "B", "boundary"],
+        ["Viewer call", "viewer", "V", "visual"],
+        ["Camera request", "camera", "C", "capture"],
+        ["MDP evaluation", "end", "E", "yes"]
+      ];
+      byId("timeline").innerHTML =
+        `<caption>Two actions · ${pretty(2000 * d / hz)} ms of simulated time</caption>` +
+        `<thead><tr><th scope="row">Control step</th><th class="unit" colspan="${d}" scope="colgroup">1</th>` +
+        `<th class="unit split" colspan="${d}" scope="colgroup">2</th></tr><tr><th scope="row">Tick</th>` +
+        ticks.map(t => `<th scope="col" class="${t.tick === d + 1 ? "split" : ""}">${t.tick}</th>`).join("") +
+        "</tr></thead><tbody>" +
+        rows.map(([name, key, mark, tone]) => `<tr><th scope="row">${name}</th>` +
+          ticks.map(t => `<td class="${t[key] ? tone : ""} ${t.tick === d + 1 ? "split" : ""}" ` +
+            `title="${name} · tick ${t.tick} · ${pretty(1000 * t.tick / hz)} ms">${t[key] ? mark : "·"}</td>`).join("") +
+          "</tr>").join("") + "</tbody>";
+      const describe = key => at(key).length ? `at ticks ${at(key).join(", ")}` : "none in this window";
+      byId("result").textContent = `Camera: ${describe("camera")}. Viewer: ${describe("viewer")}. ` +
+        (mdp2 ? "MDP2 checks crossed viewer intervals at the end of each decision."
+          : config.owner === "backend" && d > 1
+            ? "Only the last tick of each decision reaches the outer render check and scene update."
+            : "The loop can visit every tick. A lazy camera still waits for a reader.");
+      byId("assumptions").textContent = mdp2
+        ? "MDP2: selected camera, update_period = 0, no terminal camera pass. Step.RENDER is separate from the viewer."
+        : "Classic: initial capture at tick 0. Read once after each decision. Period 2h means two physics ticks since the last refresh. Loop ownership is assumed, not negotiated here.";
+    }
+
+    byId("settings").addEventListener("change", drawTrace);
+    byId("defaults").addEventListener("click", () => {
+      byId("settings").reset();
+      byId("refresh").disabled = false;
+      drawTrace();
+    });
+    drawTrace();
+    byId("explorer").hidden = false;
+
+    // Keep the local source links usable offline, with optional pinned line references.
+    const revision = "9148bb9200a9e1388a789554de199bde1d59fbac";
+    document.querySelectorAll("a[data-lines]").forEach(local => {
+      const file = local.getAttribute("href").slice(3);
+      const lines = local.dataset.lines;
+      const pinned = document.createElement("a");
+      pinned.className = "line";
+      pinned.href = `https://github.com/isaac-sim/IsaacLab/blob/${revision}/${file}#L${lines.replace("-", "-L")}`;
+      pinned.textContent = `L${lines} ↗`;
+      pinned.setAttribute("aria-label", `Open ${local.textContent}, lines ${lines} on GitHub`);
+      local.title = file;
+      const group = document.createElement("span");
+      local.replaceWith(group);
+      group.append(local, pinned);
+    });
+
+    const links = Array.from(document.querySelectorAll("nav a"));
+    const sections = links.map(link => byId(link.hash.slice(1)));
+    function markSection() {
+      let index = 0;
+      for (const [i, section] of sections.entries()) {
+        if (section.getBoundingClientRect().top <= 100) index = i;
+      }
+      links.forEach((link, i) => {
+        if (index === i) link.setAttribute("aria-current", "location");
+        else link.removeAttribute("aria-current");
+      });
+    }
+    window.addEventListener("scroll", markSection, {passive: true});
+    window.addEventListener("resize", markSection);
+    markSection();
+  </script>
+</body>
+</html>
