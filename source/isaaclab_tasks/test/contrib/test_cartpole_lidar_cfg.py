@@ -39,6 +39,7 @@ def test_lidar_task_uses_ovrtx_and_drops_the_camera(cfg_cls):
     validate(cfg)
     assert isinstance(cfg.scene.lidar, LidarCfg)
     assert isinstance(cfg.scene.lidar.renderer_cfg, OVRTXRendererCfg)
+    assert cfg.scene.lidar.include_invalid_points is True
     assert getattr(cfg.scene, "tiled_camera", None) is None
     assert cfg.scene.lidar.renderer_cfg.motion_bvh == "auto"
     assert cfg.scene.num_envs == 64

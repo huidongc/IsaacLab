@@ -115,11 +115,12 @@ class OVRTXLidarCfg(LidarCfg):
     If true, all rays are emitted at the frame timestamp.
     """
 
-    include_invalid_points: bool = True
-    """Keep missed rays in their original slots. Tiled OvRTX lidar requires True.
+    include_invalid_points: bool = False
+    """Whether to keep missed returns in their original slots. Defaults to False.
 
-    Missed rays have non-finite coordinates in
-    :attr:`~isaaclab.sensors.lidar.LidarData.points`.
+    By default, hits are packed at the start of each environment's row in scan order.
+    Set this to True for a ray-aligned range image. In either layout,
+    :attr:`~isaaclab.sensors.lidar.LidarData.valid` identifies the hits.
     """
 
     return_processing_mode: Literal["waveform", "directDetector", "directMaterial"] = "waveform"
@@ -176,13 +177,8 @@ class OVRTXLidarCfg(LidarCfg):
                 f" got {self.return_processing_mode!r}."
             )
 
-    def validate_config(self) -> None:
-        """Require the dense return layout used by the tiled point-cloud reader."""
-        if not self.include_invalid_points:
-            raise ValueError("Tiled OvRTX lidar requires include_invalid_points=True to preserve missed-ray slots.")
-
     def num_rays(self) -> int:
-        """Return the number of point slots in one full scan.
+        """Return the point capacity per environment, independent of the number of hits.
 
         A solid-state scan fires the pattern once. A rotary scan repeats it once per azimuth step
         across the configured window. Each firing keeps :attr:`max_returns` slots. ``LidarWpm``

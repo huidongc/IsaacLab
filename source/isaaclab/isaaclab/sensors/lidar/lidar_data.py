@@ -13,16 +13,17 @@ from isaaclab.utils.warp import ProxyArray
 class LidarData:
     """Batched lidar returns for one sensor.
 
-    Buffers live on the simulation device. Ray ``r`` of environment ``i`` is ``points[i, r]``.
-    A missed ray is non-finite, matching a ray-caster miss, and ``valid[i, r]`` is false.
+    Buffers live on the simulation device and have one fixed-capacity row per environment.
+    Packed rows store hits first in scan order. Ray-aligned rows keep missed returns in their
+    original slots. In either layout, use :attr:`valid` to select matching points and intensities.
     """
 
     def __init__(self, num_envs: int, num_rays: int, device: str):
-        """Allocate one point slot for every ray in every environment.
+        """Allocate space for one full scan per environment.
 
         Args:
             num_envs: Number of environments.
-            num_rays: Ray slots in each environment, including misses.
+            num_rays: Maximum number of return slots per environment.
             device: Simulation device that stores the buffers.
         """
         self._points = ProxyArray(wp.full((num_envs, num_rays), wp.vec3f(wp.inf), dtype=wp.vec3f, device=device))
@@ -35,16 +36,16 @@ class LidarData:
 
         The frame is ``WORLD`` or ``SENSOR``. The
         Warp array has shape ``(num_envs, num_rays)`` and dtype ``vec3f``. The Torch view has shape
-        ``(num_envs, num_rays, 3)``. Misses are non-finite when invalid points are kept.
+        ``(num_envs, num_rays, 3)``. Misses and unused slots are non-finite.
         """
         return self._points
 
     @property
     def intensity(self) -> ProxyArray:
-        """Return intensity, shape ``(num_envs, num_rays)``. Misses are zero."""
+        """Return intensity, shape ``(num_envs, num_rays)``. Misses and unused slots are zero."""
         return self._intensity
 
     @property
     def valid(self) -> ProxyArray:
-        """Whether each ray hit something, shape ``(num_envs, num_rays)``."""
+        """Whether each slot contains a hit, shape ``(num_envs, num_rays)``."""
         return self._valid
