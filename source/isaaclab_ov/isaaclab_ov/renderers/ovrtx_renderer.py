@@ -1242,8 +1242,7 @@ class OVRTXRenderer(BaseRenderer):
             device: Device used to map the point cloud.
 
         Returns:
-            The mapped point cloud, or ``None`` when no frame was published or the only candidate frame is an
-            incomplete OVRTX 0.7 scan.
+            The mapped point cloud, or ``None`` for startup, no frame or an incomplete OVRTX 0.7 scan.
 
         Raises:
             KeyError: If a candidate frame has no point-cloud render variable.
@@ -1283,11 +1282,11 @@ class OVRTXRenderer(BaseRenderer):
         maps: contextlib.ExitStack,
         render_var: RenderVarOutput,
         device: Device,
-    ) -> MappedRenderVar:
+    ) -> MappedRenderVar | None:
         """Map one point cloud onto ``maps``.
 
-        A CUDA map with no coordinates raises before any sensor row is written. The mapping is already on
-        ``maps`` when that happens, and closing the stack releases it.
+        A startup output has zero-length point tensors. A complete scan with no hits still has
+        capacity-sized tensors, even in compact mode.
 
         Args:
             maps: Stack that releases the mapping.
@@ -1295,29 +1294,24 @@ class OVRTXRenderer(BaseRenderer):
             device: Device used to map the point cloud.
 
         Returns:
-            The mapped point cloud.
+            The mapped point cloud, or ``None`` for a startup output.
 
         Raises:
-            RuntimeError: If a CUDA map contains no coordinates.
+            RuntimeError: If a CUDA map has missing or unexpectedly empty coordinates.
         """
-
-        def _mapped_lidar_cloud_is_empty(mapped) -> bool:
-            """Return whether a mapped lidar cloud has an empty coordinate buffer.
-
-            A missing or unreadable Coordinates channel counts as empty. A buffer is empty when any axis has
-            length zero, which covers both ``(0, 3)`` and the per-tile ``(tiles, 3, points)`` layout.
-            """
-            try:
-                shape = mapped["Coordinates"].shape
-                return any(int(dim) == 0 for dim in shape)
-            except (TypeError, KeyError, RuntimeError, AttributeError):
-                return True
-
         # Keep this mapping open with the other products until every one has been checked.
         mapped = maps.enter_context(self._map_lidar_point_cloud(render_var, device))
-        # An empty CUDA cloud is a failed map. Raising before the copy loop leaves the sensor buffer unchanged.
-        if device is Device.CUDA and _mapped_lidar_cloud_is_empty(mapped):
-            raise RuntimeError("OVRTX lidar CUDA point cloud was empty")
+        if device is Device.CUDA:
+            try:
+                shape = mapped["Coordinates"].shape
+            except (TypeError, KeyError, RuntimeError, AttributeError) as exc:
+                raise RuntimeError("OVRTX lidar CUDA point cloud was empty") from exc
+            if 0 in shape:
+                # validPointCount is the published capacity, not the number of hits.
+                capacity = mapped.params.get("validPointCount")
+                if capacity is not None and np.from_dlpack(capacity).item() == 0:
+                    return None
+                raise RuntimeError("OVRTX lidar CUDA point cloud was empty")
         return mapped
 
     def _publish_lidar_output(

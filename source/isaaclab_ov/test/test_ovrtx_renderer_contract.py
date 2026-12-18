@@ -910,6 +910,93 @@ def _mapped_cartesian_lidar_cloud(tile_markers: list[float], num_rays: int):
     return MappedCloud()
 
 
+def _compact_lidar_cloud(counts: list[int], offsets: list[int], hits: list[float]):
+    """Build a capacity-sized native cloud with three slots per tile and identifiable packed hits."""
+    cloud = _mapped_cartesian_lidar_cloud([0.0] * len(counts), num_rays=3)
+    cloud.params.update(compactionType=np.array([2]), tileStridePoints=np.array([0]))
+    cloud["Counts"] = np.array([len(hits)], dtype=np.int32)
+    cloud["TilePointCounts"] = np.array(counts, dtype=np.uint64)
+    cloud["TilePointOffsets"] = np.array(offsets, dtype=np.uint64)
+    cloud["Coordinates"][: len(hits), 0] = hits
+    cloud["Intensity"][: len(hits)] = np.array(hits) * 0.5
+    cloud["Flags"][len(hits) :] = 0
+    return cloud
+
+
+def test_compact_lidar_publishes_only_due_rows_across_products(monkeypatch):
+    """Product-relative offsets skip the duplicate tile, and a shorter scan clears old hits."""
+    from isaaclab.sensors import LidarData
+
+    renderer = _make_ovrtx_renderer_without_backend()
+    monkeypatch.setattr(renderer, "_map_lidar_point_cloud", lambda cloud, device: contextlib.nullcontext(cloud))
+    lidar = ovrtx_renderer_module.OVRTXLidarRenderData("SplitLidar", 0.1, ["/L0", "/L1", "/L2", "/L3"], 3)
+    first, second = lidar.render_product_paths
+    data = LidarData(4, 3, "cpu")
+    data.points.torch.fill_(-1.0)
+    data.intensity.torch.fill_(7.0)
+    data.valid.torch.fill_(True)
+    mask = wp.array([True, True, False, True], dtype=wp.bool, device="cpu")
+
+    def frame(cloud):
+        return types.SimpleNamespace(
+            frames=[types.SimpleNamespace(end_time=1.0, render_vars={lidar.point_cloud_path: cloud})]
+        )
+
+    # The second product starts with two hits from environment zero, not three slots.
+    products = {
+        first: frame(_compact_lidar_cloud([2, 0, 1], [0, 2, 2, 3], [2.0, 4.0, 6.0])),
+        second: frame(_compact_lidar_cloud([2, 1], [0, 2, 3], [2.0, 4.0, 8.0])),
+    }
+    renderer._publish_lidar_output(lidar, products, data, env_mask=mask)
+    torch.testing.assert_close(
+        data.valid.torch, torch.tensor([[True, True, False], [False] * 3, [True] * 3, [True, False, False]])
+    )
+    torch.testing.assert_close(
+        data.intensity.torch, torch.tensor([[1.0, 2.0, 0.0], [0.0] * 3, [7.0] * 3, [4.0, 0.0, 0.0]])
+    )
+    assert torch.isinf(data.points.torch[~data.valid.torch]).all()
+    torch.testing.assert_close(
+        data.points.torch[..., 0][data.valid.torch], torch.tensor([2.0, 4.0, -1.0, -1.0, -1.0, 8.0])
+    )
+
+    # A later product still starting up holds the whole scan. A complete all-miss scan clears due rows.
+    held = data.points.torch.clone()
+    products[first] = frame(_compact_lidar_cloud([0, 0, 0], [0, 0, 0, 0], []))
+    startup = _compact_lidar_cloud([0, 0], [0, 0, 0], [])
+    startup.params["validPointCount"] = np.array([0])
+    startup["Coordinates"] = startup["Coordinates"][:0]
+    products[second] = frame(startup)
+    renderer._publish_lidar_output(lidar, products, data, env_mask=mask)
+    torch.testing.assert_close(data.points.torch, held)
+
+    products[second] = frame(_compact_lidar_cloud([0, 0], [0, 0, 0], []))
+    renderer._publish_lidar_output(lidar, products, data, env_mask=mask)
+    due = wp.to_torch(mask)
+    assert not data.valid.torch[due].any()
+    assert torch.isinf(data.points.torch[due]).all()
+    assert data.intensity.torch[due].eq(0.0).all()
+    torch.testing.assert_close(data.points.torch[~due], held[~due])
+
+
+def test_compact_lidar_does_not_read_past_published_hits():
+    """Never publish padding as a hit, even if a tile range reaches into the unused capacity."""
+    from isaaclab.sensors import LidarData
+
+    cloud = _compact_lidar_cloud([1, 2], [0, 1, 3], [2.0])
+    data = LidarData(2, 3, "cpu")
+    mask = wp.ones(2, dtype=wp.bool, device="cpu")
+    ovrtx_renderer_module.copy_tiled_point_cloud(
+        cloud, data.points.torch, data.intensity.torch, data.valid.torch, env_mask=mask
+    )
+    assert data.valid.torch[0, 0] and not data.valid.torch[1].any()
+
+    cloud["TilePointOffsets"] = cloud["TilePointOffsets"][:-1]
+    with pytest.raises(RuntimeError, match="TilePointOffsets"):
+        ovrtx_renderer_module.copy_tiled_point_cloud(
+            cloud, data.points.torch, data.intensity.torch, data.valid.torch, env_mask=mask
+        )
+
+
 def _assert_repeated_source_tile_is_dropped(renderer, lidar_render_data) -> None:
     """Later products publish each environment's returns and omit the prepended source tile.
 

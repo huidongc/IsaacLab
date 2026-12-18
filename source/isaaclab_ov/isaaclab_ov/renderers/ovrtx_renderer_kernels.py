@@ -200,6 +200,33 @@ def normalize_mesh_normals(normals: wp.array(dtype=wp.vec3)):
     normals[i] = wp.normalize(normals[i])
 
 
+@wp.func
+def _write_lidar_return(
+    coordinates: wp.array2d(dtype=wp.float32),
+    intensity: wp.array(dtype=wp.float32),
+    points: wp.array(dtype=wp.vec3f),
+    intensity_out: wp.array(dtype=wp.float32),
+    valid: wp.array(dtype=wp.bool),
+    spherical: bool,
+    src: int,
+    dst: int,
+):
+    """Write a hit in Cartesian coordinates, or clear a miss or padding slot when ``src`` is negative."""
+    if src >= 0:
+        point = wp.vec3f(coordinates[src, 0], coordinates[src, 1], coordinates[src, 2])
+        if spherical:
+            azimuth = wp.radians(point[0])
+            elevation = wp.radians(point[1])
+            horizontal = point[2] * wp.cos(elevation)
+            point = wp.vec3f(horizontal * wp.cos(azimuth), horizontal * wp.sin(azimuth), point[2] * wp.sin(elevation))
+        points[dst] = point
+        intensity_out[dst] = intensity[src]
+    else:
+        points[dst] = wp.vec3f(wp.inf, wp.inf, wp.inf)
+        intensity_out[dst] = 0.0
+    valid[dst] = src >= 0
+
+
 @wp.kernel(enable_backward=False)
 def copy_dense_lidar_points_kernel(
     coordinates: wp.array2d(dtype=wp.float32),
@@ -212,27 +239,52 @@ def copy_dense_lidar_points_kernel(
     env_mask: wp.array(dtype=wp.bool),
     stride: int,
 ):
-    """Copy one dense lidar cloud into the environments selected by ``env_mask``.
-
-    Bit 6 of ``flags`` marks a hit; misses become non-finite. ``stride`` is the slot count of one tile.
-    """
+    """Copy dense slots in ray order. Bit 6 of ``flags`` marks a hit."""
     i = wp.tid()
     if not env_mask[i // stride]:
         return
-    hit = (flags[i] & wp.int32(0x40)) != wp.int32(0)
-    if hit:
-        point = wp.vec3f(coordinates[i, 0], coordinates[i, 1], coordinates[i, 2])
-        if spherical:
-            azimuth = wp.radians(point[0])
-            elevation = wp.radians(point[1])
-            horizontal = point[2] * wp.cos(elevation)
-            point = wp.vec3f(horizontal * wp.cos(azimuth), horizontal * wp.sin(azimuth), point[2] * wp.sin(elevation))
-        points[i] = point
-        intensity_out[i] = intensity[i]
-    else:
-        points[i] = wp.vec3f(wp.inf, wp.inf, wp.inf)
-        intensity_out[i] = 0.0
-    valid[i] = hit
+    src = i if (flags[i] & wp.int32(0x40)) != wp.int32(0) else -1
+    _write_lidar_return(coordinates, intensity, points, intensity_out, valid, spherical, src, i)
+
+
+@wp.kernel(enable_backward=False)
+def copy_compact_lidar_points_kernel(
+    coordinates: wp.array2d(dtype=wp.float32),
+    intensity: wp.array(dtype=wp.float32),
+    counts: wp.array(dtype=wp.int32),
+    tile_counts: wp.array(dtype=wp.uint64),
+    offsets: wp.array(dtype=wp.uint64),
+    points: wp.array(dtype=wp.vec3f),
+    intensity_out: wp.array(dtype=wp.float32),
+    valid: wp.array(dtype=wp.bool),
+    spherical: bool,
+    env_mask: wp.array(dtype=wp.bool),
+    first_tile: int,
+    capacity: int,
+):
+    """Copy each tile's packed hits to the front of its row and clear the remaining slots."""
+    env, slot = wp.tid()
+    if not env_mask[env]:
+        return
+
+    # Offsets address the whole product, including a possible leading source tile. Check the
+    # range on device before narrowing the native uint64 indices or reading any point data.
+    tile = first_tile + env
+    start = offsets[tile]
+    end = offsets[tile + 1]
+    count = tile_counts[tile]
+    total = wp.uint64(counts[0])
+    src = int(-1)
+    if (
+        wp.uint64(slot) < count
+        and count <= wp.uint64(capacity)
+        and start <= end
+        and end - start == count
+        and end <= total
+        and total <= wp.uint64(coordinates.shape[0])
+    ):
+        src = int(start) + slot
+    _write_lidar_return(coordinates, intensity, points, intensity_out, valid, spherical, src, env * capacity + slot)
 
 
 @wp.kernel

@@ -40,12 +40,6 @@ def _lidar_cfg(**overrides) -> OVRTXLidarCfg:
     return OVRTXLidarCfg(**values)
 
 
-def test_lidar_cfg_rejects_dropped_misses():
-    """Compacted returns cannot be placed in their original ray slots."""
-    with pytest.raises(ValueError, match="include_invalid_points=True"):
-        validate(_lidar_cfg(include_invalid_points=False))
-
-
 def test_lidar_cfg_rejects_a_non_positive_azimuth_step():
     """A rotary step of zero cannot divide the azimuth window."""
     with pytest.raises(ValueError, match="rot_pattern_firing_res_deg"):
@@ -165,21 +159,21 @@ def test_spawn_lidar_authors_runtime_schema(monkeypatch, raw_version, harmonized
 
     stage = Usd.Stage.CreateInMemory()
     with _mock_ovrtx_version(monkeypatch, raw_version), sim_utils.use_stage(stage):
-        prim = ovrtx_lidar_sensor.spawn_lidar(
-            "/World/Lidar",
-            _lidar_cfg(
-                prim_path="/World/Lidar",
-                frame_rate=(25.0, 2.0),
-                elements_coords_type="SPHERICAL",
-                output_frame_of_reference="WORLD",
-                tiled_subsampling=0,
-                return_processing_mode="directDetector",
-            ),
+        cfg = _lidar_cfg(
+            prim_path="/World/Lidar",
+            frame_rate=(25.0, 2.0),
+            elements_coords_type="SPHERICAL",
+            output_frame_of_reference="WORLD",
+            tiled_subsampling=0,
+            return_processing_mode="directDetector",
         )
+        validate(cfg)
+        prim = ovrtx_lidar_sensor.spawn_lidar("/World/Lidar", cfg)
 
     schemas = tuple(prim.GetMetadata("apiSchemas").GetAddedOrExplicitItems())
     assert not prim.GetAttribute("cameraSensorType").IsValid()
     if harmonized:
+        assert prim.GetAttribute("omni:sensor:lidar:generic:wpm:includeInvalidPoints").Get() is False
         assert prim.GetTypeName() == "OmniSensorLidar"
         assert schemas == ("OmniSensorLidarGenericWpmAPI", "OmniSensorLidarGenericWpmFiringPatternAPI:p001")
         assert prim.GetAttribute("omni:sensor:modelName").Get() == "lidar.generic.wpm"
@@ -190,6 +184,7 @@ def test_spawn_lidar_authors_runtime_schema(monkeypatch, raw_version, harmonized
         assert prim.GetAttribute("omni:sensor:lidar:generic:wpm:returnProcessingMode").Get() == "directDetector"
         assert prim.GetAttribute("omni:sensor:lidar:generic:wpm:tiledSubsampling").Get() == 1
     else:
+        assert prim.GetAttribute("omni:sensor:LidarWpm:includeInvalidPoints").Get() is False
         assert prim.GetTypeName() == "OmniLidar"
         assert schemas == ("OmniSensorGenericLidarWpmAPI", "OmniSensorGenericLidarWpmFiringPatternAPI:p001")
         assert prim.GetAttribute("omni:sensor:modelName").Get() == "LidarWpm"
@@ -271,17 +266,18 @@ def test_tiled_lidar_returns_are_local_to_each_environment():
                 mass_props=sim_utils.MassCfg(mass=1.0),
             ),
         )
-        # Two rays, fired together. instant_lidar publishes the whole scan in one render step.
+        # The first ray points away from the target. The next two hit different parts of its top face.
         lidar = _lidar_cfg(
             prim_path="{ENV_REGEX_NS}/Lidar",
             scan_type="solidState",
-            azimuth_deg=[-8.0, 12.0],
-            elevation_deg=[-5.0, 10.0],
-            fire_time_ns=[0, 0],
-            channel_id=[0, 1],
+            azimuth_deg=[120.0, -8.0, 12.0],
+            elevation_deg=[0.0, -5.0, 10.0],
+            fire_time_ns=[0, 0, 0],
+            channel_id=[0, 1, 2],
             instant_lidar=True,
             offset=OVRTXLidarCfg.OffsetCfg(pos=(0.2, 0.1, 3.0), rot=(0.0, 0.0, 0.5, math.sqrt(0.75))),
         )
+        dense = replace(lidar, prim_path="{ENV_REGEX_NS}/Dense", include_invalid_points=True)
 
         # Same pattern in spherical coordinates and in the world frame. replace() keeps instant_lidar.
         spherical = replace(lidar, prim_path="{ENV_REGEX_NS}/Spherical", elements_coords_type="SPHERICAL")
@@ -310,10 +306,15 @@ def test_tiled_lidar_returns_are_local_to_each_environment():
         data = lidar.data
         points, valid = data.points.torch, data.valid.torch
 
-        # Both tiles hit. Each environment has two rays, and every return is valid and finite.
-        assert points.shape == (2, 2, 3)
-        assert valid.all()
-        assert torch.isfinite(points).all()
+        # Same capacity, but only the dense opt-in keeps the first ray's miss in slot zero.
+        dense = scene["dense"].data
+        assert points.shape == dense.points.torch.shape == (2, 3, 3)
+        assert valid[:, :2].all() and not valid[:, 2].any()
+        assert not dense.valid.torch[:, 0].any() and dense.valid.torch[:, 1:].all()
+        assert torch.isfinite(points[:, :2]).all()
+        assert torch.isinf(points[:, 2]).all() and torch.isinf(dense.points.torch[:, 0]).all()
+        torch.testing.assert_close(points[:, :2], dense.points.torch[:, 1:], atol=1e-4, rtol=1e-5)
+        torch.testing.assert_close(data.intensity.torch[:, :2], dense.intensity.torch[:, 1:])
 
         # Hits are sensor-local. The tiles are 8 m apart, so a world-frame leak would separate the rows.
         torch.testing.assert_close(points[0], points[1], atol=1e-3, rtol=0.0)
@@ -321,7 +322,7 @@ def test_tiled_lidar_returns_are_local_to_each_environment():
         # Spherical samples convert to the same Cartesian points. This does not compare sensor and world frames.
         for native, converted in ((lidar, scene["spherical"]), (scene["world"], scene["world_spherical"])):
             expected, actual = native.data, converted.data
-            assert expected.valid.torch.all()
+            assert expected.valid.torch[:, :2].all()
             torch.testing.assert_close(actual.valid.torch, expected.valid.torch)
             torch.testing.assert_close(actual.points.torch, expected.points.torch, atol=1e-4, rtol=1e-5)
 
@@ -330,7 +331,7 @@ def test_tiled_lidar_returns_are_local_to_each_environment():
         lidar.reset(env_ids=[0])
         assert not lidar.data.valid.torch[0].any()
         assert not torch.isfinite(lidar.data.points.torch[0]).any()
-        assert lidar.data.valid.torch[1].all()
+        assert lidar.data.valid.torch[1, :2].all()
         torch.testing.assert_close(lidar.data.points.torch[1], kept)
 
         # After a reset of environment 0, the periodic lidar captures again but writes only that
@@ -345,7 +346,7 @@ def test_tiled_lidar_returns_are_local_to_each_environment():
         sim.step(render=False)
         scene.update(sim.get_physics_dt())
         assert not torch.allclose(lidar.data.points.torch[1], kept, atol=1e-3)
-        assert periodic.data.valid.torch[0].all()
+        assert periodic.data.valid.torch[0, :2].all()
         torch.testing.assert_close(periodic.data.points.torch[1], periodic_kept)
 
 
@@ -371,7 +372,13 @@ def test_referenced_lidar_follows_authored_mount():
         )
         spawn_lidar(
             str(platform.GetPath()) + "/Lidar",
-            _lidar_cfg(scan_type="solidState", offset=mount, output_frame_of_reference="WORLD", instant_lidar=True),
+            _lidar_cfg(
+                scan_type="solidState",
+                offset=mount,
+                output_frame_of_reference="WORLD",
+                instant_lidar=True,
+                include_invalid_points=True,
+            ),
         )
         return platform
 
@@ -387,7 +394,7 @@ def test_referenced_lidar_follows_authored_mount():
                 mass_props=sim_utils.MassCfg(mass=1.0),
             ),
         )
-        # spawn=None binds the prim authored on the platform instead of creating another lidar.
+        # spawn=None must honor the prim's authored dense layout even though the config defaults to packed.
         lidar = _lidar_cfg(
             prim_path="{ENV_REGEX_NS}/Platform/Lidar",
             spawn=None,
