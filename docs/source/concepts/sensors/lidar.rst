@@ -43,26 +43,13 @@ Each index in the four firing-pattern lists describes one ray. Supply equally lo
 nonempty lists of azimuths, elevations, firing times within the tick, and channel IDs.
 A solid-state scan fires the pattern once. The default rotary scan repeats it across the
 azimuth window in steps of ``rot_pattern_firing_res_deg``. Use ``cfg.num_rays()`` to get the
-capacity of each environment's row, including multiple returns and any tiled subsampling.
+number of output slots per environment, including multiple returns and any tiled subsampling.
 
 The default renderer configuration sets ``motion_bvh="auto"``. If you supply an explicit
 :class:`~isaaclab_ov.renderers.OVRTXRendererCfg`, set ``motion_bvh`` to ``"auto"`` or ``"enable"``.
 
 Read the point cloud
 --------------------
-
-Choose the layout based on how the policy uses the scan:
-
-* **Packed hits** (``include_invalid_points=False``, the default): OvRTX drops missed returns.
-  Each row starts with the hits in scan order. Use this layout for a point network that consumes
-  a set of points. A slot index does not identify an authored ray.
-* **Ray-aligned returns** (``include_invalid_points=True``): each sampled ray keeps its return
-  slots, including misses. Set this explicitly for a CNN that rasterizes a range image by ray index.
-
-Both layouts have the same buffer shapes. For example, if the first of three rays misses and the
-other two hit, ``valid`` is ``[True, True, False]`` in packed mode and ``[False, True, True]``
-in ray-aligned mode. A slot with ``valid=False`` has non-finite coordinates and zero intensity.
-With ``spawn=None``, the existing lidar prim determines the layout.
 
 In a standalone simulation loop, advance physics and the scene's sensor clocks before reading
 the measurement. Reading ``data`` captures the scan when it is due.
@@ -125,8 +112,7 @@ Run the Cartpole lidar example
 ------------------------------
 
 The experimental ``IsaacContrib-Cartpole-Lidar`` and ``IsaacContrib-Cartpole-Lidar-Direct`` tasks
-place a side-mounted OvRTX lidar aimed at the cart and pole. Both set ``include_invalid_points=True``
-so each sampled ray maps to the same pixel across scans. The policy receives two consecutive
+place a side-mounted OvRTX lidar aimed at the cart and pole. The policy receives two consecutive
 range images of shape ``(49, 161)``. Each pixel holds the sensor-frame hit distance divided by
 12 meters, with zero for a miss or an unsampled ray. The critic receives the four joint-state values.
 
